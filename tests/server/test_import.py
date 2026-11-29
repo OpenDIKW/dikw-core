@@ -735,6 +735,122 @@ def test_extract_safely_rejects_chained_pax_headers_ancestor_collision_and_nonze
     assert e3.value.code == "tar_invalid"
 
 
+def test_extract_safely_gnu_longname_and_sparse_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GNU longname headers work within cap and fail over cap; all GNU
+    sparse parser hooks reject before parsing sparse maps."""
+    from dikw_core.server import routes_import
+
+    long_rel = "sources/" + ("a" * 110) + ".md"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.GNU_FORMAT) as tf:
+        body = b"# long\n"
+        ti = tarfile.TarInfo(long_rel)
+        ti.size = len(body)
+        tf.addfile(ti, io.BytesIO(body))
+    tar_path = tmp_path / "gnulong.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+
+    t_ok = tmp_path / "stage_ok"
+    t_ok.mkdir()
+    _extract_safely(tar_path, t_ok, max_bytes=4096)
+    assert (t_ok / long_rel).read_bytes() == body
+
+    monkeypatch.setattr(routes_import, "_MAX_TAR_EXTENDED_HEADER_BYTES", 32)
+    t_cap = tmp_path / "stage_cap"
+    t_cap.mkdir()
+    with pytest.raises(BadRequest) as exc_cap:
+        _extract_safely(tar_path, t_cap, max_bytes=4096)
+    assert exc_cap.value.code == "import_too_large"
+
+    # Direct verification of GNU sparse pre-parse hooks (old-style, 0.0, 0.1).
+    bti = routes_import._BoundedTarInfo("sources/sp.md")
+    with pytest.raises(routes_import._UnsupportedTarMember):
+        bti._proc_sparse(None)  # type: ignore[arg-type]
+    with pytest.raises(routes_import._UnsupportedTarMember):
+        bti._proc_gnusparse_00(bti, [])
+    with pytest.raises(routes_import._UnsupportedTarMember):
+        bti._proc_gnusparse_01(bti, {})
+
+
+def test_bounded_decompressed_stream_and_defensive_extract_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover defensive extraction branches: pre-exceeded stream limit,
+    negative member size, unreadable extractfile, and mkdir collisions."""
+    import gzip
+
+    from dikw_core.server import routes_import
+
+    # 1. _BoundedDecompressedStream.read when already over limit (remaining < 0).
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=gz_buf, mode="wb") as gz:
+        gz.write(b"hello")
+    gz_buf.seek(0)
+    with gzip.GzipFile(fileobj=gz_buf, mode="rb") as gz:
+        stream = routes_import._BoundedDecompressedStream(gz, limit=2)
+        stream._read = 3
+        with pytest.raises(routes_import._DecompressedQuotaExceeded):
+            stream.read(1)
+
+    # 2. Defensive guard when member.size < 0 -> tar_invalid.
+    p_small = tmp_path / "small.tar.gz"
+    p_small.write_bytes(tar_bytes({"sources/doc.md": b"hi"}))
+    t_neg = tmp_path / "stage_neg"
+    t_neg.mkdir()
+    real_check_member = routes_import._check_member
+
+    def _neg_size_check(member: tarfile.TarInfo, target: Path) -> Path:
+        dest = real_check_member(member, target)
+        member.size = -1
+        return dest
+
+    monkeypatch.setattr(routes_import, "_check_member", _neg_size_check)
+    with pytest.raises(BadRequest) as e_neg:
+        _extract_safely(p_small, t_neg, max_bytes=4096)
+    assert e_neg.value.code == "tar_invalid"
+    monkeypatch.undo()
+
+    # 3. tf.extractfile returning None -> tar_invalid.
+    t_none = tmp_path / "stage_none"
+    t_none.mkdir()
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", lambda self, m: None)
+    with pytest.raises(BadRequest) as e_none:
+        _extract_safely(p_small, t_none, max_bytes=4096)
+    assert e_none.value.code == "tar_invalid"
+    monkeypatch.undo()
+
+    # 4. dest.mkdir and dest.parent.mkdir raising NotADirectoryError -> tar_invalid.
+    dir_buf = io.BytesIO()
+    with tarfile.open(fileobj=dir_buf, mode="w:gz") as tf:
+        d = tarfile.TarInfo("sources/sub")
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+    p_dir = tmp_path / "dir.tar.gz"
+    p_dir.write_bytes(dir_buf.getvalue())
+    t_dir = tmp_path / "stage_dir"
+    t_dir.mkdir()
+
+    def _raise_not_dir(*args: Any, **kwargs: Any) -> None:
+        raise NotADirectoryError("conflict")
+
+    monkeypatch.setattr(Path, "mkdir", _raise_not_dir)
+    with pytest.raises(BadRequest) as e_dir:
+        _extract_safely(p_dir, t_dir, max_bytes=4096)
+    assert e_dir.value.code == "tar_invalid"
+
+    t_file = tmp_path / "stage_file"
+    monkeypatch.undo()
+    t_file.mkdir()
+    monkeypatch.setattr(Path, "mkdir", _raise_not_dir)
+    with pytest.raises(BadRequest) as e_file:
+        _extract_safely(p_small, t_file, max_bytes=4096)
+    assert e_file.value.code == "tar_invalid"
+
+
 def test_extract_safely_preserves_filtered_mode_and_mtime(
     tmp_path: Path,
 ) -> None:

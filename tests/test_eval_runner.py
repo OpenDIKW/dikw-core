@@ -1413,3 +1413,61 @@ def test_resolve_snapshot_dirs_rejects_self_and_partial_symlinks(
     with pytest.raises(EvalError, match="symlink"):
         _resolve_snapshot_dirs(root, "toy/snap")
 
+
+def test_resolve_snapshot_dirs_defense_in_depth_containment_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the defense-in-depth ``_assert_within`` and root-equality
+    guards on both ``cache_dir`` and ``partial_dir``."""
+    from dikw_core.eval import runner as runner_mod
+
+    root = tmp_path / "snapshots"
+    root.mkdir()
+    root_resolved = root.resolve()
+
+    # 1. cache_dir fails _assert_within
+    def _fail_first(base: Path, candidate: Path) -> Path:
+        raise ValueError("escaped")
+
+    monkeypatch.setattr(runner_mod, "_assert_within", _fail_first)
+    with pytest.raises(EvalError, match="snapshot cache path escapes"):
+        runner_mod._resolve_snapshot_dirs(root, "toy/snap")
+
+    # 2. cache_dir resolves equal to root
+    monkeypatch.setattr(
+        runner_mod, "_assert_within", lambda base, candidate: root_resolved
+    )
+    with pytest.raises(EvalError, match="snapshot cache path resolves to snapshot root"):
+        runner_mod._resolve_snapshot_dirs(root, "toy/snap")
+
+    # 3. cache_dir passes, partial_dir fails _assert_within
+    calls = 0
+
+    def _fail_second(base: Path, candidate: Path) -> Path:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return root_resolved / "toy" / "snap"
+        raise ValueError("partial escaped")
+
+    monkeypatch.setattr(runner_mod, "_assert_within", _fail_second)
+    with pytest.raises(EvalError, match="snapshot partial path escapes"):
+        runner_mod._resolve_snapshot_dirs(root, "toy/snap")
+
+    # 4. cache_dir passes, partial_dir resolves equal to root
+    calls = 0
+
+    def _root_on_second(base: Path, candidate: Path) -> Path:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return root_resolved / "toy" / "snap"
+        return root_resolved
+
+    monkeypatch.setattr(runner_mod, "_assert_within", _root_on_second)
+    with pytest.raises(
+        EvalError, match="snapshot partial path resolves to snapshot root"
+    ):
+        runner_mod._resolve_snapshot_dirs(root, "toy/snap")
+
