@@ -758,3 +758,115 @@ def test_load_dataset_synth_thresholds_namespaced_view_synth_accepted(
     from dikw_core.eval.dataset import SUPPORTED_VIEWS
 
     assert "synth" in SUPPORTED_VIEWS
+
+
+# ---- dataset name filesystem-safety validation -----------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "/tmp/escaped",
+        "../escaped",
+        "a/../b",
+        "sub/dir",
+        r"sub\dir",
+        "..",
+        ".",
+        "has space",
+        "toy\n",
+        "",
+    ],
+)
+def test_load_dataset_rejects_unsafe_name(tmp_path: Path, bad_name: str) -> None:
+    """dataset.yaml ``name`` is interpolated into snapshot cache paths, so
+    absolute paths, traversal segments, separators, and unsafe chars must be
+    rejected at load time."""
+    ds = _write_valid_dataset(tmp_path)
+    (ds / "dataset.yaml").write_text(
+        f"name: {bad_name!r}\n"
+        "description: unsafe name test\n"
+        "thresholds:\n"
+        "  hit_at_3: 0.5\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DatasetError, match="dataset name"):
+        load_dataset(ds)
+
+
+def test_load_dataset_rejects_non_string_name(tmp_path: Path) -> None:
+    ds = _write_valid_dataset(tmp_path)
+    (ds / "dataset.yaml").write_text(
+        "name: [a, b]\n"
+        "thresholds:\n"
+        "  hit_at_3: 0.5\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DatasetError, match="name"):
+        load_dataset(ds)
+
+
+def test_load_dataset_rejects_unsafe_directory_fallback_name(tmp_path: Path) -> None:
+    """When ``name:`` is omitted from dataset.yaml, the directory name fallback
+    must still satisfy the filesystem-safe charset."""
+    ds = _write_valid_dataset(tmp_path, name="bad dir name")
+    (ds / "dataset.yaml").write_text(
+        "description: no explicit name\n"
+        "thresholds:\n"
+        "  hit_at_3: 0.5\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(DatasetError, match="dataset name"):
+        load_dataset(ds)
+
+
+def test_load_dataset_preserves_safe_symlink_alias_when_name_omitted(
+    tmp_path: Path,
+) -> None:
+    """When ``dataset.yaml`` omits ``name``, a safe symlink alias pointing at a
+    directory with an unsafe real name keeps the alias as ``spec.name``."""
+    target = _write_valid_dataset(tmp_path, name="dir with spaces")
+    (target / "dataset.yaml").write_text(
+        "description: no explicit name\n"
+        "thresholds:\n"
+        "  hit_at_3: 0.5\n",
+        encoding="utf-8",
+    )
+    alias = tmp_path / "safe-alias"
+    try:
+        alias.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as e:  # pragma: no cover - Windows
+        pytest.skip(f"symlinks unavailable in this environment: {e}")
+    spec = load_dataset(alias)
+    assert spec.name == "safe-alias"
+
+
+def test_load_dataset_resolves_dotdot_fallback_name(tmp_path: Path) -> None:
+    """When ``dataset.yaml`` omits ``name`` and the caller passes a path
+    ending in ``..`` (e.g. ``toy/sub/..``), derive the default name from the
+    resolved directory instead of rejecting literal ``'..'``."""
+    ds = _write_valid_dataset(tmp_path, name="toy")
+    (ds / "dataset.yaml").write_text(
+        "description: no explicit name\n"
+        "thresholds:\n"
+        "  hit_at_3: 0.5\n",
+        encoding="utf-8",
+    )
+    sub = ds / "sub"
+    sub.mkdir()
+    spec = load_dataset(sub / "..")
+    assert spec.name == "toy"
+
+
+def test_dataset_spec_rejects_unsafe_name_direct_construction(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    with pytest.raises(ValidationError, match="dataset name"):
+        DatasetSpec(
+            name="../escape",
+            thresholds={},
+            corpus_dir=corpus,
+            queries=[Query(q="alpha", expect_any=["alpha"])],
+        )
