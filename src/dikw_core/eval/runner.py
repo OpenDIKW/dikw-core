@@ -41,6 +41,7 @@ from typing import Any, Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field
 
 from .. import api
+from ..api_path_safety import _assert_within
 from ..config import (
     CONFIG_FILENAME,
     AssetsConfig,
@@ -69,7 +70,7 @@ from ..schemas import ChunkRecord, DocumentRecord, Hit, Layer, LinkRecord, LinkT
 from ..storage import Storage, build_storage
 from ..storage._schema import SCHEMA_VERSION
 from ..storage.base import NotSupported
-from .dataset import DatasetSpec
+from .dataset import DatasetSpec, validate_dataset_name
 from .fake_embedder import FakeEmbeddings
 from .judge import (
     CategoryOption,
@@ -182,6 +183,11 @@ def _corpus_cache_key(
     ablation under ``cache_mode="read_write"`` is both fast (no re-embed)
     and correct.
     """
+    try:
+        safe_name = validate_dataset_name(spec.name)
+    except ValueError as e:
+        raise EvalError(str(e)) from e
+
     h = hashlib.sha256()
     for path in sorted(spec.corpus_dir.rglob("*")):
         if not path.is_file():
@@ -200,9 +206,65 @@ def _corpus_cache_key(
     from ..domains.info.chunk import CHUNKER_VERSION
 
     return (
-        f"{spec.name}/{model}__{dim_str}__{digest}"
+        f"{safe_name}/{model}__{dim_str}__{digest}"
         f"__mm{mm_str}__cjk{cjk_tokenizer}__sf{SCHEMA_VERSION}__chk{CHUNKER_VERSION}"
     )
+
+
+def _resolve_snapshot_dirs(root: Path, key: str) -> tuple[Path, Path]:
+    """Resolve ``(cache_dir, partial_dir)`` and require strict containment under ``root``.
+
+    Guards against absolute keys, ``..`` / ``.`` segments, backslashes, or
+    pre-existing symlinks inside ``root`` pointing outside the snapshot root
+    before any ``mkdir`` / ``rmtree`` / ``os.replace`` runs.
+    """
+    if not key or "\\" in key:
+        raise EvalError(f"invalid snapshot cache key: {key!r}")
+    raw_segments = key.split("/")
+    key_path = Path(key)
+    if key_path.is_absolute() or any(
+        seg in ("", ".", "..") for seg in raw_segments
+    ):
+        raise EvalError(f"unsafe snapshot cache key: {key!r}")
+
+    root_resolved = root.resolve()
+    cur = root_resolved
+    for seg in raw_segments:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise EvalError(
+                f"snapshot cache path traverses symlink under {root_resolved}: {key!r}"
+            )
+    partial_raw = cur.parent / (cur.name + ".partial")
+    if partial_raw.is_symlink():
+        raise EvalError(
+            f"snapshot partial path is a symlink under {root_resolved}: {key!r}"
+        )
+
+    try:
+        cache_dir = _assert_within(root_resolved, root_resolved / key_path)
+    except ValueError as e:
+        raise EvalError(
+            f"snapshot cache path escapes snapshot root {root_resolved}: {key!r}"
+        ) from e
+    if cache_dir == root_resolved:
+        raise EvalError(
+            f"snapshot cache path resolves to snapshot root {root_resolved}: {key!r}"
+        )
+
+    partial_candidate = cache_dir.parent / (cache_dir.name + ".partial")
+    try:
+        partial_dir = _assert_within(root_resolved, partial_candidate)
+    except ValueError as e:
+        raise EvalError(
+            f"snapshot partial path escapes snapshot root {root_resolved}: {key!r}"
+        ) from e
+    if partial_dir == root_resolved:
+        raise EvalError(
+            f"snapshot partial path resolves to snapshot root {root_resolved}: {key!r}"
+        )
+
+    return cache_dir, partial_dir
 
 
 class EvalError(RuntimeError):
@@ -567,8 +629,7 @@ async def run_eval(
             cjk_tokenizer=effective_retrieval_cfg.cjk_tokenizer,
             mm_fingerprint=mm_fingerprint,
         )
-        cache_dir = root / key
-        partial_dir = cache_dir.parent / (cache_dir.name + ".partial")
+        cache_dir, partial_dir = _resolve_snapshot_dirs(root, key)
 
         if cache_mode == "rebuild":
             # Force cold rebuild: drop both the final and any half-built

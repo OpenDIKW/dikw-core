@@ -20,6 +20,7 @@ request.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import json
 import logging
 import os
@@ -45,6 +46,21 @@ logger = logging.getLogger(__name__)
 # 1 GiB is generous for an md+assets bundle but avoids the worst-case
 # wedge on a runaway tarball.
 _DEFAULT_MAX_IMPORT_BYTES = 1 * 1024 * 1024 * 1024
+_EXTRACT_CHUNK_BYTES = 64 * 1024
+# Maximum bytes a single tar extended header (PAX / GNU longname / longlink)
+# may declare before ``tarfile`` reads it into memory.
+_MAX_TAR_EXTENDED_HEADER_BYTES = 64 * 1024
+# Maximum consecutive chained PAX / GNU extended headers before a real member.
+# Stops crafted 0-byte XHDTYPE chains from tripping ``RecursionError`` in
+# ``tarfile._proc_pax`` / ``_proc_gnulong``.
+_MAX_TAR_EXTENDED_HEADER_DEPTH = 16
+# Maximum number of tar members accepted in a single import archive.
+_MAX_TAR_MEMBERS = 100_000
+# Independent budget for tar framing overhead (512-byte headers, PAX headers,
+# block padding, EOF trailer). Enforced separately from ``max_bytes`` so
+# headers/empty members cannot consume unused file-content quota, while
+# batches of many small files still work under a tight file quota.
+_MAX_TAR_FRAMING_BYTES = 64 * 1024 * 1024
 _ALLOWED_TOP_DIRS = ("sources",)
 
 STAGING_DIRNAME = ".dikw/staging"
@@ -122,7 +138,7 @@ def make_router(*, auth_dep: Any) -> APIRouter:
         try:
             tarball_path = staging_root / "_payload.tar.gz"
             written = await _save_payload(payload, tarball_path, max_bytes)
-            _extract_safely(tarball_path, staging_root)
+            _extract_safely(tarball_path, staging_root, max_bytes=max_bytes)
             os.unlink(tarball_path)
             file_rejects = _verify_manifest(staging_root, manifest_obj)
             _verify_markdown_refs(staging_root, manifest_obj)
@@ -211,25 +227,261 @@ async def _save_payload(
     return total
 
 
-def _extract_safely(tarball: Path, target: Path) -> None:
-    """Extract a tar.gz, rejecting anything that escapes ``target``.
+class _DecompressedQuotaExceeded(Exception):
+    """Raised when the raw decompressed tar stream or header exceeds its cap."""
 
-    Two layers of defence:
-      * member.name path-traversal check (``..`` segments, absolute
-        paths) — common ``tarbomb`` defence.
-      * post-resolve ``commonpath`` check — guards against symlink
-        members and platform-specific edge cases (``\\`` on Windows).
+    def __init__(self, limit_kind: str, limit_bytes: int) -> None:
+        super().__init__(f"{limit_kind} exceeded {limit_bytes} bytes")
+        self.limit_kind = limit_kind
+        self.limit_bytes = limit_bytes
+
+
+class _UnsupportedTarMember(Exception):
+    """Raised before ``tarfile`` parses an unsupported member format (e.g. sparse)."""
+
+
+class _BoundedTarInfo(tarfile.TarInfo):
+    """``TarInfo`` that caps extended headers and rejects sparse maps before parsing."""
+
+    def _check_extended_header_size(self) -> None:
+        if self.size < 0 or self.size > _MAX_TAR_EXTENDED_HEADER_BYTES:
+            raise _DecompressedQuotaExceeded(
+                "tar_extended_header", _MAX_TAR_EXTENDED_HEADER_BYTES
+            )
+
+    def _enter_extended_header(self, tf: tarfile.TarFile) -> int:
+        self._check_extended_header_size()
+        depth = int(getattr(tf, "_dikw_ext_header_depth", 0)) + 1
+        if depth > _MAX_TAR_EXTENDED_HEADER_DEPTH:
+            raise _UnsupportedTarMember(
+                f"tarball exceeds {_MAX_TAR_EXTENDED_HEADER_DEPTH} chained extended headers"
+            )
+        tf._dikw_ext_header_depth = depth  # type: ignore[attr-defined]
+        return depth
+
+    def _proc_pax(self, tarfile: tarfile.TarFile) -> Any:
+        depth = self._enter_extended_header(tarfile)
+        try:
+            return super()._proc_pax(tarfile)  # type: ignore[misc]
+        finally:
+            tarfile._dikw_ext_header_depth = depth - 1  # type: ignore[attr-defined]
+
+    def _proc_gnulong(self, tarfile: tarfile.TarFile) -> Any:
+        depth = self._enter_extended_header(tarfile)
+        try:
+            return super()._proc_gnulong(tarfile)  # type: ignore[misc]
+        finally:
+            tarfile._dikw_ext_header_depth = depth - 1  # type: ignore[attr-defined]
+
+    def _proc_sparse(self, tarfile: tarfile.TarFile) -> Any:
+        raise _UnsupportedTarMember(
+            f"tarball contains unsupported sparse member: {self.name!r}"
+        )
+
+    def _proc_gnusparse_00(self, next: tarfile.TarInfo, raw_headers: Any) -> Any:
+        raise _UnsupportedTarMember(
+            f"tarball contains unsupported sparse member: {next.name!r}"
+        )
+
+    def _proc_gnusparse_01(self, next: tarfile.TarInfo, pax_headers: Any) -> Any:
+        raise _UnsupportedTarMember(
+            f"tarball contains unsupported sparse member: {next.name!r}"
+        )
+
+    def _proc_gnusparse_10(
+        self, next: tarfile.TarInfo, pax_headers: Any, tarfile: tarfile.TarFile
+    ) -> Any:
+        raise _UnsupportedTarMember(
+            f"tarball contains unsupported sparse member: {next.name!r}"
+        )
+
+
+class _BoundedDecompressedStream:
+    """File-like wrapper capping total bytes decompressed from a gzip stream."""
+
+    def __init__(self, raw: gzip.GzipFile, limit: int) -> None:
+        self._raw = raw
+        self.limit = limit
+        self._read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self.limit - self._read
+        if remaining < 0:
+            raise _DecompressedQuotaExceeded("tar_stream_overhead", self.limit)
+        to_read = remaining + 1 if size < 0 else min(size, remaining + 1)
+        data = self._raw.read(to_read)
+        self._read += len(data)
+        if self._read > self.limit:
+            raise _DecompressedQuotaExceeded("tar_stream_overhead", self.limit)
+        return data
+
+
+def _extract_safely(
+    tarball: Path,
+    target: Path,
+    *,
+    max_bytes: int = _DEFAULT_MAX_IMPORT_BYTES,
+) -> None:
+    """Extract a tar.gz while enforcing path containment and uncompressed quota.
+
+    Layers of defence:
+      * streaming tar read over a bounded gzip reader (stops PAX-header or
+        non-tar gzip bombs before decompressing unbounded data);
+      * member safety check (rejects symlinks/hardlinks, non-regular/non-dir
+        entries, ``..`` segments, absolute paths, backslashes, paths outside
+        ``sources/``, and post-resolve escapes);
+      * per-member and cumulative declared ``TarInfo.size`` cap against
+        ``max_bytes`` before reading a member's body;
+      * streaming chunk-copy with a running extracted-byte counter so a lying
+        ``TarInfo.size`` cannot write past ``max_bytes``.
     """
-    with tarfile.open(tarball, mode="r:gz") as tf:
-        members = tf.getmembers()
-        for m in members:
-            _check_member(m, target)
-        # Python 3.12+ ships a ``filter='data'`` helper; we use it as a
-        # belt to ``_check_member``'s suspenders.
-        tf.extractall(target, filter="data")
+    base = target.resolve()
+    declared_total = 0
+    extracted_total = 0
+    member_count = 0
+
+    try:
+        with gzip.open(tarball, mode="rb") as gz:
+            # Framing budget starts at ``_MAX_TAR_FRAMING_BYTES`` independent of
+            # ``max_bytes`` so tar metadata/empty members cannot consume unused
+            # file-content quota. It expands by each validated member's size
+            # only while that member's body is read.
+            bounded = _BoundedDecompressedStream(gz, _MAX_TAR_FRAMING_BYTES)
+            with tarfile.open(
+                fileobj=bounded,
+                mode="r|",
+                tarinfo=_BoundedTarInfo,
+            ) as tf:  # type: ignore[call-overload]
+                for member in tf:
+                    member_count += 1
+                    if member_count > _MAX_TAR_MEMBERS:
+                        raise BadRequest(
+                            f"import archive exceeds {_MAX_TAR_MEMBERS} members",
+                            code="import_too_large",
+                            detail={
+                                "max_bytes": max_bytes,
+                                "limit": "tar_member_count",
+                                "max_members": _MAX_TAR_MEMBERS,
+                            },
+                        )
+                    dest = _check_member(member, base)
+                    try:
+                        filtered = tarfile.data_filter(member, str(base))
+                    except (
+                        tarfile.FilterError,
+                        FileExistsError,
+                        NotADirectoryError,
+                    ) as e:
+                        raise BadRequest(
+                            f"tarball member rejected by data filter: {e}",
+                            code="tar_invalid",
+                        ) from e
+                    if member.isdir():
+                        if member.size != 0:
+                            raise BadRequest(
+                                f"tarball directory has non-zero size: {member.name!r}",
+                                code="tar_invalid",
+                            )
+                        if dest.exists() and not dest.is_dir():
+                            raise BadRequest(
+                                f"tarball directory conflicts with file: {member.name!r}",
+                                code="tar_invalid",
+                            )
+                        try:
+                            dest.mkdir(parents=True, exist_ok=True)
+                        except (FileExistsError, NotADirectoryError) as e:
+                            raise BadRequest(
+                                f"tarball directory conflicts with file: {member.name!r}",
+                                code="tar_invalid",
+                            ) from e
+                        tf.members.clear()
+                        continue
+
+                    if member.size < 0:
+                        raise BadRequest(
+                            f"tarball member has negative size: {member.name!r}",
+                            code="tar_invalid",
+                        )
+                    if (
+                        member.size > max_bytes
+                        or declared_total + member.size > max_bytes
+                    ):
+                        raise BadRequest(
+                            f"import uncompressed size exceeds {max_bytes} bytes",
+                            code="import_too_large",
+                            detail={"max_bytes": max_bytes},
+                        )
+                    declared_total += member.size
+                    bounded.limit = (
+                        extracted_total + member.size + _MAX_TAR_FRAMING_BYTES
+                    )
+
+                    src = tf.extractfile(member)
+                    if src is None:
+                        raise BadRequest(
+                            f"tarball member is not readable: {member.name!r}",
+                            code="tar_invalid",
+                        )
+                    try:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                    except (FileExistsError, NotADirectoryError) as e:
+                        raise BadRequest(
+                            f"tarball path conflicts with existing file: {member.name!r}",
+                            code="tar_invalid",
+                        ) from e
+                    if dest.is_symlink() or dest.is_dir():
+                        raise BadRequest(
+                            f"tarball path conflicts with existing entry: {member.name!r}",
+                            code="tar_invalid",
+                        )
+                    flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_TRUNC
+                        | getattr(os, "O_BINARY", 0)
+                    )
+                    fd = os.open(dest, flags, 0o600)
+                    with src, os.fdopen(fd, "wb") as dst:
+                        while True:
+                            remaining = max_bytes - extracted_total
+                            chunk = src.read(
+                                min(_EXTRACT_CHUNK_BYTES, remaining + 1)
+                            )
+                            if not chunk:
+                                break
+                            extracted_total += len(chunk)
+                            if extracted_total > max_bytes:
+                                raise BadRequest(
+                                    f"import uncompressed size exceeds {max_bytes} bytes",
+                                    code="import_too_large",
+                                    detail={"max_bytes": max_bytes},
+                                )
+                            dst.write(chunk)
+                    bounded.limit = extracted_total + _MAX_TAR_FRAMING_BYTES
+                    if filtered.mode is not None:
+                        with contextlib.suppress(OSError):
+                            os.chmod(dest, filtered.mode)
+                    if filtered.mtime is not None:
+                        with contextlib.suppress(OSError):
+                            os.utime(dest, (filtered.mtime, filtered.mtime))
+                    # Drop processed TarInfo objects so large archives stay O(1)
+                    # in worker memory during streaming extraction.
+                    tf.members.clear()
+    except _UnsupportedTarMember as e:
+        raise BadRequest(str(e), code="tar_invalid") from e
+    except _DecompressedQuotaExceeded as e:
+        raise BadRequest(
+            f"import archive {e.limit_kind} exceeds {e.limit_bytes} bytes",
+            code="import_too_large",
+            detail={
+                "max_bytes": max_bytes,
+                "limit": e.limit_kind,
+                "limit_bytes": e.limit_bytes,
+            },
+        ) from e
 
 
-def _check_member(member: tarfile.TarInfo, target: Path) -> None:
+def _check_member(member: tarfile.TarInfo, target: Path) -> Path:
     name = member.name
     if not name:
         raise BadRequest(
@@ -253,9 +505,23 @@ def _check_member(member: tarfile.TarInfo, target: Path) -> None:
             f"tarball path escapes root: {name!r}",
             code="tar_path_traversal",
         )
-    top = parts[0] if parts else ""
+    if not (member.isreg() or member.isdir()) or member.issparse():
+        raise BadRequest(
+            f"tarball contains unsupported member type: {name!r}",
+            code="tar_invalid",
+        )
+    base = target.resolve()
     if member.isdir():
-        return
+        resolved = (base / name).resolve()
+        try:
+            resolved.relative_to(base)
+        except ValueError as e:
+            raise BadRequest(
+                f"tarball path escapes root after resolve: {name!r}",
+                code="tar_path_traversal",
+            ) from e
+        return resolved
+    top = parts[0] if parts else ""
     if top not in _ALLOWED_TOP_DIRS:
         raise BadRequest(
             f"tarball file outside sources/: {name!r}",
@@ -263,8 +529,7 @@ def _check_member(member: tarfile.TarInfo, target: Path) -> None:
             detail={"allowed": list(_ALLOWED_TOP_DIRS)},
         )
     # Final resolved-path check.
-    resolved = (target / name).resolve()
-    base = target.resolve()
+    resolved = (base / name).resolve()
     try:
         resolved.relative_to(base)
     except ValueError as e:
@@ -272,6 +537,7 @@ def _check_member(member: tarfile.TarInfo, target: Path) -> None:
             f"tarball path escapes root after resolve: {name!r}",
             code="tar_path_traversal",
         ) from e
+    return resolved
 
 
 def _verify_manifest(

@@ -1231,3 +1231,243 @@ def test_synth_eval_error_is_eval_error_subclass() -> None:
     # handlers catch SynthEvalError.
     assert issubclass(SynthEvalError, EvalError)
 
+
+# ---- snapshot cache root containment ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_name_kind",
+    ["parent_traversal", "subdir_sep", "dotdot", "dot", "absolute"],
+)
+async def test_run_eval_rejects_unsafe_spec_name_before_fs_mutation(
+    tmp_path: Path,
+    bad_name_kind: str,
+) -> None:
+    """Even if a caller bypasses ``DatasetSpec`` validation (e.g.
+    ``model_construct``), ``run_eval`` must reject unsafe names and never
+    mkdir/rmtree/replace outside ``cache_root``."""
+    abs_target = tmp_path / "abs-escaped"
+    bad_name = {
+        "parent_traversal": "../escaped",
+        "subdir_sep": "sub/dir",
+        "dotdot": "..",
+        "dot": ".",
+        "absolute": str(abs_target),
+    }[bad_name_kind]
+
+    ds = _write_dataset(tmp_path / "ds", queries=[("alpha", ["alpha"])])
+    valid_spec = load_dataset(ds)
+    bypassed = DatasetSpec.model_construct(
+        name=bad_name,
+        description=valid_spec.description,
+        thresholds=valid_spec.thresholds,
+        corpus_dir=valid_spec.corpus_dir,
+        queries=valid_spec.queries,
+        targets=valid_spec.targets,
+        modes=valid_spec.modes,
+        synth=valid_spec.synth,
+        judge=valid_spec.judge,
+        expected=valid_spec.expected,
+    )
+    cache_root = tmp_path / "snapshots"
+    sentinel_dir = tmp_path / "escaped"
+    sentinel_dir.mkdir()
+    sentinel_file = sentinel_dir / "keep.txt"
+    sentinel_file.write_text("keep", encoding="utf-8")
+
+    for mode_name in ("read_write", "rebuild"):
+        with pytest.raises(EvalError):
+            await run_eval(
+                bypassed,
+                cache_root=cache_root,
+                cache_mode=mode_name,  # type: ignore[arg-type]
+            )
+
+    assert not cache_root.exists()
+    assert not abs_target.exists()
+    assert sentinel_file.read_text(encoding="utf-8") == "keep"
+
+
+async def test_run_eval_rejects_symlink_escape_before_mkdir_or_rmtree(
+    tmp_path: Path,
+) -> None:
+    """A pre-existing symlink inside ``cache_root`` pointing outside must be
+    caught by ``resolve()`` containment before any ``rmtree``/``mkdir``/``replace``."""
+    ds = _write_dataset(tmp_path / "ds", queries=[("alpha", ["alpha"])])
+    spec = load_dataset(ds)
+
+    cache_root = tmp_path / "snapshots"
+    cache_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    sentinel = outside / "sentinel.txt"
+    sentinel.write_text("untouched", encoding="utf-8")
+    try:
+        (cache_root / spec.name).symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as e:  # pragma: no cover - Windows
+        pytest.skip(f"symlinks unavailable in this environment: {e}")
+
+    for mode_name in ("read_write", "rebuild"):
+        with pytest.raises(EvalError, match="symlink"):
+            await run_eval(
+                spec,
+                cache_root=cache_root,
+                cache_mode=mode_name,  # type: ignore[arg-type]
+            )
+
+    assert sentinel.read_text(encoding="utf-8") == "untouched"
+    assert [p.name for p in outside.iterdir()] == ["sentinel.txt"]
+
+
+async def test_run_eval_rejects_in_root_snapshot_symlink_before_rmtree(
+    tmp_path: Path,
+) -> None:
+    """A symlink inside ``cache_root`` pointing to another directory inside
+    ``cache_root`` must also be rejected so ``rebuild`` cannot delete the
+    linked sibling directory."""
+    from dikw_core.eval.runner import _corpus_cache_key
+
+    ds = _write_dataset(tmp_path / "ds", queries=[("alpha", ["alpha"])])
+    spec = load_dataset(ds)
+    cache_root = tmp_path / "snapshots"
+    victim = cache_root / "victim"
+    victim.mkdir(parents=True)
+    keep = victim / "keep.txt"
+    keep.write_text("safe", encoding="utf-8")
+
+    key = _corpus_cache_key(spec, "fake", 64, cjk_tokenizer="jieba")
+    snap_path = cache_root / key
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        snap_path.symlink_to(victim, target_is_directory=True)
+    except (OSError, NotImplementedError) as e:  # pragma: no cover - Windows
+        pytest.skip(f"symlinks unavailable in this environment: {e}")
+
+    with pytest.raises(EvalError, match="symlink"):
+        await run_eval(spec, cache_root=cache_root, cache_mode="rebuild")
+
+    assert keep.read_text(encoding="utf-8") == "safe"
+
+
+async def test_run_eval_rejects_traversal_in_embedding_model_cache_key(
+    tmp_path: Path,
+) -> None:
+    """Containment must also guard the full cache key (e.g. a traversal
+    segment inside ``embedding_model``) before mutating the filesystem."""
+    from dikw_core.config import ProviderConfig
+
+    ds = _write_dataset(tmp_path / "ds", queries=[("alpha", ["alpha"])])
+    spec = load_dataset(ds)
+    cache_root = tmp_path / "snapshots"
+    provider = ProviderConfig(
+        llm_api_key_env="ANTHROPIC_API_KEY",
+        embedding_model="../../escaped-model",
+        embedding_dim=64,
+        embedding_revision="",
+        embedding_normalize=True,
+        embedding_distance="cosine",
+        embedding_api_key_env="OPENAI_API_KEY",
+    )
+
+    with pytest.raises(EvalError):
+        await run_eval(spec, provider_config=provider, cache_root=cache_root)
+
+    assert not cache_root.exists()
+    assert not (tmp_path / "escaped-model").exists()
+
+
+def test_resolve_snapshot_dirs_guards_edge_cases(tmp_path: Path) -> None:
+    """Direct coverage of ``_resolve_snapshot_dirs`` key-shape guards."""
+    from dikw_core.eval.runner import _resolve_snapshot_dirs
+
+    root = tmp_path / "snapshots"
+    root.mkdir()
+
+    for bad_key in ("", r"toy\sub", "/abs/key", "toy/../escape", "toy/./sub"):
+        with pytest.raises(EvalError):
+            _resolve_snapshot_dirs(root, bad_key)
+
+
+def test_resolve_snapshot_dirs_rejects_self_and_partial_symlinks(
+    tmp_path: Path,
+) -> None:
+    """Symlinks resolving to root itself or pre-existing ``.partial`` symlinks
+    must be rejected before any filesystem mutation."""
+    from dikw_core.eval.runner import _resolve_snapshot_dirs
+
+    root = tmp_path / "snapshots"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    try:
+        (root / "selflink").symlink_to(root, target_is_directory=True)
+    except (OSError, NotImplementedError) as e:  # pragma: no cover - Windows
+        pytest.skip(f"symlinks unavailable in this environment: {e}")
+    with pytest.raises(EvalError, match="symlink"):
+        _resolve_snapshot_dirs(root, "selflink")
+
+    ds_dir = root / "toy"
+    ds_dir.mkdir()
+    (ds_dir / "snap.partial").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(EvalError, match="symlink"):
+        _resolve_snapshot_dirs(root, "toy/snap")
+
+
+def test_resolve_snapshot_dirs_defense_in_depth_containment_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the defense-in-depth ``_assert_within`` and root-equality
+    guards on both ``cache_dir`` and ``partial_dir``."""
+    from dikw_core.eval import runner as runner_mod
+
+    root = tmp_path / "snapshots"
+    root.mkdir()
+    root_resolved = root.resolve()
+
+    # 1. cache_dir fails _assert_within
+    def _fail_first(base: Path, candidate: Path) -> Path:
+        raise ValueError("escaped")
+
+    monkeypatch.setattr(runner_mod, "_assert_within", _fail_first)
+    with pytest.raises(EvalError, match="snapshot cache path escapes"):
+        runner_mod._resolve_snapshot_dirs(root, "toy/snap")
+
+    # 2. cache_dir resolves equal to root
+    monkeypatch.setattr(
+        runner_mod, "_assert_within", lambda base, candidate: root_resolved
+    )
+    with pytest.raises(EvalError, match="snapshot cache path resolves to snapshot root"):
+        runner_mod._resolve_snapshot_dirs(root, "toy/snap")
+
+    # 3. cache_dir passes, partial_dir fails _assert_within
+    calls = 0
+
+    def _fail_second(base: Path, candidate: Path) -> Path:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return root_resolved / "toy" / "snap"
+        raise ValueError("partial escaped")
+
+    monkeypatch.setattr(runner_mod, "_assert_within", _fail_second)
+    with pytest.raises(EvalError, match="snapshot partial path escapes"):
+        runner_mod._resolve_snapshot_dirs(root, "toy/snap")
+
+    # 4. cache_dir passes, partial_dir resolves equal to root
+    calls = 0
+
+    def _root_on_second(base: Path, candidate: Path) -> Path:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return root_resolved / "toy" / "snap"
+        return root_resolved
+
+    monkeypatch.setattr(runner_mod, "_assert_within", _root_on_second)
+    with pytest.raises(
+        EvalError, match="snapshot partial path resolves to snapshot root"
+    ):
+        runner_mod._resolve_snapshot_dirs(root, "toy/snap")
+

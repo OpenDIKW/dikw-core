@@ -337,8 +337,10 @@ token comes from the file, and so on.
   `(created_at DESC, task_id ASC)` keyset — clients must treat it as
   opaque and replay it verbatim on the next request. A tampered or
   forged cursor surfaces as `400 invalid_cursor`.
-* **Import payload size** — `POST /v1/import` accepts up to 1 GiB by
-  default. Override via `DIKW_SERVER_MAX_IMPORT_BYTES=<int>`.
+* **Import payload size** — `POST /v1/import` caps both the compressed
+  upload payload and the total uncompressed extracted file size at 1 GiB
+  by default (plus bounded tar framing and member limits). Override via
+  `DIKW_SERVER_MAX_IMPORT_BYTES=<int>`.
 
 ### Sources import (`POST /v1/import`)
 
@@ -382,7 +384,7 @@ Error codes:
 
 | code | layer | meaning |
 |---|---|---|
-| `import_too_large` | request | exceeds `DIKW_SERVER_MAX_IMPORT_BYTES` |
+| `import_too_large` | request | exceeds `DIKW_SERVER_MAX_IMPORT_BYTES` (compressed or uncompressed) or archive framing/member limits |
 | `tar_path_traversal` / `tar_link_forbidden` / `tar_unexpected_path` / `tar_invalid` | tar safety | refused before extraction |
 | `manifest_malformed` / `manifest_invalid` | schema | manifest JSON / pydantic validation |
 | `manifest_packages_missing` | schema | legacy files-only manifest no longer accepted |

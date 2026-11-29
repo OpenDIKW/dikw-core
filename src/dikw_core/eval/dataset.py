@@ -25,12 +25,20 @@ file, no plugin system: the filesystem layout *is* the contract.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, Self
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 # Retrieval metrics — gated by ``run_eval``. ``ndcg_at_10`` / ``recall_at_100``
 # are added for public-benchmark calibration (BEIR / CMTEB report these as
@@ -99,6 +107,23 @@ QueryType = Literal["doc", "text_chunk", "asset", "mixed"]
 
 class DatasetError(RuntimeError):
     """Raised when a dataset directory is malformed or missing pieces."""
+
+
+# Dataset names become the leading path segment under the eval snapshot cache
+# root (``<snapshot_root>/<dataset>/<model>__...``). Restrict to a single
+# filesystem-safe segment (same charset as ``_SAFE_ARM_NAME`` in
+# ``evals/tools/compare_models.py``), while explicitly rejecting ``.`` / ``..``.
+_SAFE_DATASET_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def validate_dataset_name(name: str) -> str:
+    """Validate that a dataset name is a single filesystem-safe path segment."""
+    if not name or name in (".", "..") or not _SAFE_DATASET_NAME.fullmatch(name):
+        raise ValueError(
+            f"invalid dataset name {name!r}: must match [A-Za-z0-9._-]+ "
+            "and must not be '.' or '..'"
+        )
+    return name
 
 
 class AssetTarget(BaseModel):
@@ -410,6 +435,11 @@ class DatasetSpec(BaseModel):
     judge: JudgeSection = Field(default_factory=JudgeSection)
     expected: ExpectedSpec | None = None
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return validate_dataset_name(v)
+
 
 def datasets_root() -> Path:
     """Where packaged datasets live.
@@ -479,9 +509,23 @@ def load_dataset(name_or_path: str | Path) -> DatasetSpec:
     if expected is not None:
         _validate_expected_against_corpus(expected, corpus_dir)
 
+    raw_name = meta.get("name")
+    if raw_name is None:
+        name = path.resolve().name if path.name in ("", ".", "..") else path.name
+    elif isinstance(raw_name, str):
+        name = raw_name
+    else:
+        raise DatasetError(
+            f"dataset.yaml 'name' must be a string, got {type(raw_name).__name__}"
+        )
+    try:
+        validate_dataset_name(name)
+    except ValueError as e:
+        raise DatasetError(str(e)) from e
+
     try:
         return DatasetSpec(
-            name=str(meta.get("name") or path.name),
+            name=name,
             description=str(meta.get("description") or ""),
             thresholds=thresholds,
             corpus_dir=corpus_dir,

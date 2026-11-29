@@ -22,10 +22,12 @@ from typing import Any
 import httpx
 import pytest
 
+from dikw_core.server.errors import BadRequest
 from dikw_core.server.routes_import import (
     Manifest,
     ManifestEntry,
     PackageEntry,
+    _extract_safely,
     _verify_markdown_refs,
 )
 
@@ -317,3 +319,577 @@ def test_verify_markdown_refs_skips_non_file_md_path(tmp_path: Path) -> None:
         total_bytes=0,
     )
     _verify_markdown_refs(staging, manifest)
+
+
+# ---- uncompressed import quota (gzip-bomb defence) ----------------------
+
+
+@pytest.mark.asyncio
+async def test_import_rejects_uncompressed_single_member_over_quota(
+    server_client: httpx.AsyncClient,
+    base_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A highly compressible payload under the compressed wire limit whose
+    uncompressed member exceeds ``DIKW_SERVER_MAX_IMPORT_BYTES`` must be
+    rejected with ``import_too_large`` without committing or leaking staging."""
+    monkeypatch.setenv("DIKW_SERVER_MAX_IMPORT_BYTES", "4096")
+    # 64 KiB of repeated bytes compresses to ~200 B (well under 4096 B).
+    compressible = b"A" * (64 * 1024)
+    files = {"sources/expand.md": compressible}
+    payload = tar_bytes(files)
+    assert len(payload) < 1024, "fixture must stay well below compressed quota"
+    manifest = packages_manifest(
+        files, [{"md_path": "sources/expand.md", "asset_paths": []}]
+    )
+
+    resp = await server_client.post(
+        "/v1/import",
+        files={"payload": ("u.tar.gz", payload, "application/gzip")},
+        data={"manifest": json.dumps(manifest)},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "import_too_large"
+    assert not (base_root / "sources" / "expand.md").exists()
+    staging_parent = base_root / ".dikw" / "staging"
+    assert not staging_parent.exists() or list(staging_parent.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_import_rejects_uncompressed_total_across_multiple_members(
+    server_client: httpx.AsyncClient,
+    base_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Several members each individually under the quota whose combined
+    uncompressed size exceeds ``DIKW_SERVER_MAX_IMPORT_BYTES`` must be
+    rejected with ``import_too_large``."""
+    monkeypatch.setenv("DIKW_SERVER_MAX_IMPORT_BYTES", "4096")
+    files = {
+        "sources/part1.md": b"B" * 2048,
+        "sources/part2.md": b"C" * 2048,
+        "sources/part3.md": b"D" * 2048,
+    }
+    payload = tar_bytes(files)
+    assert len(payload) < 1024
+    manifest = packages_manifest(
+        files,
+        [
+            {"md_path": "sources/part1.md", "asset_paths": []},
+            {"md_path": "sources/part2.md", "asset_paths": []},
+            {"md_path": "sources/part3.md", "asset_paths": []},
+        ],
+    )
+
+    resp = await server_client.post(
+        "/v1/import",
+        files={"payload": ("u.tar.gz", payload, "application/gzip")},
+        data={"manifest": json.dumps(manifest)},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "import_too_large"
+    for name in ("part1.md", "part2.md", "part3.md"):
+        assert not (base_root / "sources" / name).exists()
+
+
+@pytest.mark.asyncio
+async def test_import_accepts_uncompressed_payload_within_quota(
+    server_client: httpx.AsyncClient,
+    base_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid payload whose compressed AND uncompressed sizes fit within
+    ``DIKW_SERVER_MAX_IMPORT_BYTES`` must still succeed even though tar
+    framing headers push the raw tar stream above a small test quota."""
+    monkeypatch.setenv("DIKW_SERVER_MAX_IMPORT_BYTES", "2048")
+    body = b"# ok\n" + (b"x" * 1024) + b"\n"
+    files = {"sources/within.md": body}
+    payload = tar_bytes(files)
+    manifest = packages_manifest(
+        files, [{"md_path": "sources/within.md", "asset_paths": []}]
+    )
+
+    resp = await server_client.post(
+        "/v1/import",
+        files={"payload": ("u.tar.gz", payload, "application/gzip")},
+        data={"manifest": json.dumps(manifest)},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["committed"] == [0]
+    assert (base_root / "sources" / "within.md").read_bytes() == body
+
+
+def test_extract_safely_rejects_oversized_tarinfo_before_extracting(
+    tmp_path: Path,
+) -> None:
+    """A tar member whose header declares a size above quota must fail
+    immediately with ``import_too_large`` without extracting the file."""
+    tar_path = tmp_path / "oversized.tar.gz"
+    target = tmp_path / "stage"
+    target.mkdir()
+    tar_path.write_bytes(tar_bytes({"sources/big.md": b"Z" * 4096}))
+
+    with pytest.raises(BadRequest) as exc_info:
+        _extract_safely(tar_path, target, max_bytes=1024)
+    assert exc_info.value.code == "import_too_large"
+    assert not (target / "sources" / "big.md").exists()
+
+
+def test_extract_safely_enforces_streaming_counter_when_tarinfo_lies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if ``TarInfo.size`` under-reports the real byte count, the
+    running stream-copy counter must abort with ``import_too_large`` without
+    writing past the quota."""
+    tar_path = tmp_path / "lying.tar.gz"
+    target = tmp_path / "stage"
+    target.mkdir()
+    tar_path.write_bytes(tar_bytes({"sources/lie.md": b"tiny"}))
+
+    real_extractfile = tarfile.TarFile.extractfile
+
+    def lying_extractfile(
+        self: tarfile.TarFile, member: str | tarfile.TarInfo
+    ) -> Any:
+        if isinstance(member, tarfile.TarInfo) and member.name == "sources/lie.md":
+            return io.BytesIO(b"X" * 2048)
+        return real_extractfile(self, member)
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", lying_extractfile)
+
+    with pytest.raises(BadRequest) as exc_info:
+        _extract_safely(tar_path, target, max_bytes=512)
+    assert exc_info.value.code == "import_too_large"
+    dest = target / "sources" / "lie.md"
+    assert not dest.exists() or dest.stat().st_size <= 512
+
+
+def test_extract_safely_rejects_non_regular_fifo_member(tmp_path: Path) -> None:
+    """Special tar entries (e.g. FIFOs) must be rejected."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        ti = tarfile.TarInfo("sources/pipe")
+        ti.type = tarfile.FIFOTYPE
+        tf.addfile(ti)
+    tar_path = tmp_path / "fifo.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+    target = tmp_path / "stage"
+    target.mkdir()
+
+    with pytest.raises(BadRequest) as exc_info:
+        _extract_safely(tar_path, target, max_bytes=4096)
+    assert exc_info.value.code == "tar_invalid"
+
+
+def test_extract_safely_handles_directories_and_stream_quota(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Directory entries under ``sources/`` extract cleanly, while a
+    decompressed tar stream exceeding the stream budget raises
+    ``import_too_large``."""
+    from dikw_core.server import routes_import
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        d = tarfile.TarInfo("sources/nested")
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+        body = b"# nested\n"
+        f = tarfile.TarInfo("sources/nested/doc.md")
+        f.size = len(body)
+        tf.addfile(f, io.BytesIO(body))
+    tar_path = tmp_path / "nested.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+
+    target_ok = tmp_path / "stage_ok"
+    target_ok.mkdir()
+    _extract_safely(tar_path, target_ok, max_bytes=4096)
+    assert (target_ok / "sources" / "nested" / "doc.md").read_bytes() == body
+
+    # Lower the framing overhead in tests to prove the decompressed stream
+    # cap surfaces as ``import_too_large`` with distinct limit metadata without
+    # building a huge archive.
+    monkeypatch.setattr(routes_import, "_MAX_TAR_FRAMING_BYTES", 0)
+    target_cap = tmp_path / "stage_cap"
+    target_cap.mkdir()
+    with pytest.raises(BadRequest) as exc_info:
+        _extract_safely(tar_path, target_cap, max_bytes=64)
+    assert exc_info.value.code == "import_too_large"
+    assert exc_info.value.detail is not None
+    assert exc_info.value.detail["limit"] == "tar_stream_overhead"
+
+
+def test_extract_safely_rejects_dir_file_collision(
+    tmp_path: Path,
+) -> None:
+    """Conflicting dir/file entries in the same archive must be rejected."""
+    # File followed by directory with the same name -> tar_invalid.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        body = b"abc"
+        f = tarfile.TarInfo("sources/collide")
+        f.size = len(body)
+        tf.addfile(f, io.BytesIO(body))
+        d = tarfile.TarInfo("sources/collide")
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+    tar_path = tmp_path / "collide.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+    target = tmp_path / "stage_collide"
+    target.mkdir()
+    with pytest.raises(BadRequest) as exc_info:
+        _extract_safely(tar_path, target, max_bytes=4096)
+    assert exc_info.value.code == "tar_invalid"
+
+    # Directory followed by file with the same name -> tar_invalid.
+    buf2 = io.BytesIO()
+    with tarfile.open(fileobj=buf2, mode="w:gz") as tf:
+        d = tarfile.TarInfo("sources/collide2")
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+        body = b"abc"
+        f = tarfile.TarInfo("sources/collide2")
+        f.size = len(body)
+        tf.addfile(f, io.BytesIO(body))
+    tar_path2 = tmp_path / "collide2.tar.gz"
+    tar_path2.write_bytes(buf2.getvalue())
+    target2 = tmp_path / "stage_collide2"
+    target2.mkdir()
+    with pytest.raises(BadRequest) as exc_info2:
+        _extract_safely(tar_path2, target2, max_bytes=4096)
+    assert exc_info2.value.code == "tar_invalid"
+
+
+def test_extract_safely_rejects_dir_symlink_escape(tmp_path: Path) -> None:
+    """A pre-existing symlink under staging causing a directory member to
+    escape must be rejected."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = tmp_path / "stage_sym"
+    target.mkdir()
+    try:
+        (target / "sources").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError) as e:  # pragma: no cover - Windows
+        pytest.skip(f"symlinks unavailable in this environment: {e}")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        d = tarfile.TarInfo("sources/escape_dir")
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+    tar_path = tmp_path / "symdir.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+    with pytest.raises(BadRequest) as exc_info:
+        _extract_safely(tar_path, target, max_bytes=4096)
+    assert exc_info.value.code == "tar_path_traversal"
+
+
+def test_extract_safely_rejects_oversized_pax_extended_header(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized PAX extended headers must be rejected before ``tarfile``
+    buffers the header payload into memory."""
+    from dikw_core.server import routes_import
+
+    monkeypatch.setattr(routes_import, "_MAX_TAR_EXTENDED_HEADER_BYTES", 512)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        body = b"hi"
+        ti = tarfile.TarInfo("sources/pax.md")
+        ti.pax_headers = {"comment": "x" * 2048}
+        ti.size = len(body)
+        tf.addfile(ti, io.BytesIO(body))
+    tar_path = tmp_path / "bigpax.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+    target = tmp_path / "stage_pax"
+    target.mkdir()
+
+    with pytest.raises(BadRequest) as exc_info:
+        _extract_safely(tar_path, target, max_bytes=1024 * 1024)
+    assert exc_info.value.code == "import_too_large"
+    assert exc_info.value.detail is not None
+    assert exc_info.value.detail["limit"] == "tar_extended_header"
+    assert not (target / "sources" / "pax.md").exists()
+
+
+def test_extract_safely_rejects_sparse_member(tmp_path: Path) -> None:
+    """Sparse tar members are unsupported and must be rejected before
+    parsing sparse maps or writing bytes."""
+    from dikw_core.server.routes_import import _check_member
+
+    ti = tarfile.TarInfo("sources/sparse.md")
+    ti.sparse = [(0, 4096)]  # type: ignore[attr-defined]
+    with pytest.raises(BadRequest) as exc_info:
+        _check_member(ti, tmp_path)
+    assert exc_info.value.code == "tar_invalid"
+
+    # PAX GNU.sparse.major=1 / GNU.sparse.minor=0 rejected pre-parse.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        body = b"0\n"
+        sp = tarfile.TarInfo("sources/pax_sparse.md")
+        sp.pax_headers = {
+            "GNU.sparse.major": "1",
+            "GNU.sparse.minor": "0",
+            "GNU.sparse.name": "sources/pax_sparse.md",
+            "GNU.sparse.realsize": "4096",
+        }
+        sp.size = len(body)
+        tf.addfile(sp, io.BytesIO(body))
+    tar_path = tmp_path / "pax_sparse.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+    target = tmp_path / "stage_sparse"
+    target.mkdir()
+    with pytest.raises(BadRequest) as exc_info2:
+        _extract_safely(tar_path, target, max_bytes=1024 * 1024)
+    assert exc_info2.value.code == "tar_invalid"
+    assert not (target / "sources" / "pax_sparse.md").exists()
+
+
+def test_extract_safely_rejects_excessive_member_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Archives exceeding ``_MAX_TAR_MEMBERS`` must fail with
+    ``import_too_large`` even when total file bytes are tiny."""
+    from dikw_core.server import routes_import
+
+    monkeypatch.setattr(routes_import, "_MAX_TAR_MEMBERS", 2)
+    tar_path = tmp_path / "many.tar.gz"
+    tar_path.write_bytes(
+        tar_bytes(
+            {
+                "sources/a.md": b"a",
+                "sources/b.md": b"b",
+                "sources/c.md": b"c",
+            }
+        )
+    )
+    target = tmp_path / "stage_many"
+    target.mkdir()
+    with pytest.raises(BadRequest) as exc_info:
+        _extract_safely(tar_path, target, max_bytes=1024 * 1024)
+    assert exc_info.value.code == "import_too_large"
+    assert exc_info.value.detail is not None
+    assert exc_info.value.detail["limit"] == "tar_member_count"
+
+
+def test_extract_safely_rejects_chained_pax_headers_ancestor_collision_and_nonzero_dir(
+    tmp_path: Path,
+) -> None:
+    """Regression coverage for chained extended headers (no RecursionError),
+    ancestor file/dir conflicts (400 tar_invalid instead of 500), and
+    malformed DIRTYPE members with non-zero size."""
+    import gzip
+
+    # 1. Chained 0-byte XHDTYPE headers -> tar_invalid (never RecursionError).
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
+        hdr = tarfile.TarInfo("PaxHeader")
+        hdr.type = tarfile.XHDTYPE
+        hdr.size = 0
+        gz.write(hdr.tobuf(tarfile.USTAR_FORMAT) * 32)
+        gz.write(b"\0" * 1024)
+    p1 = tmp_path / "chained_pax.tar.gz"
+    p1.write_bytes(buf.getvalue())
+    t1 = tmp_path / "s1"
+    t1.mkdir()
+    with pytest.raises(BadRequest) as e1:
+        _extract_safely(p1, t1, max_bytes=4096)
+    assert e1.value.code == "tar_invalid"
+
+    # 2. Ancestor regular file followed by nested child -> tar_invalid.
+    buf2 = io.BytesIO()
+    with tarfile.open(fileobj=buf2, mode="w:gz") as tf:
+        f1 = tarfile.TarInfo("sources/a")
+        f1.size = 1
+        tf.addfile(f1, io.BytesIO(b"x"))
+        f2 = tarfile.TarInfo("sources/a/b.md")
+        f2.size = 1
+        tf.addfile(f2, io.BytesIO(b"y"))
+    p2 = tmp_path / "ancestor_file.tar.gz"
+    p2.write_bytes(buf2.getvalue())
+    t2 = tmp_path / "s2"
+    t2.mkdir()
+    with pytest.raises(BadRequest) as e2:
+        _extract_safely(p2, t2, max_bytes=4096)
+    assert e2.value.code == "tar_invalid"
+
+    # 3. DIRTYPE member with non-zero size -> tar_invalid.
+    buf3 = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf3, mode="wb") as gz:
+        d3 = tarfile.TarInfo("sources/bigdir")
+        d3.type = tarfile.DIRTYPE
+        d3.size = 1024
+        gz.write(d3.tobuf(tarfile.USTAR_FORMAT))
+        gz.write(b"\0" * 1024)
+        gz.write(b"\0" * 1024)
+    p3 = tmp_path / "nonzero_dir.tar.gz"
+    p3.write_bytes(buf3.getvalue())
+    t3 = tmp_path / "s3"
+    t3.mkdir()
+    with pytest.raises(BadRequest) as e3:
+        _extract_safely(p3, t3, max_bytes=4096)
+    assert e3.value.code == "tar_invalid"
+
+
+def test_extract_safely_gnu_longname_and_sparse_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GNU longname headers work within cap and fail over cap; all GNU
+    sparse parser hooks reject before parsing sparse maps."""
+    from dikw_core.server import routes_import
+
+    long_rel = "sources/" + ("a" * 110) + ".md"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.GNU_FORMAT) as tf:
+        body = b"# long\n"
+        ti = tarfile.TarInfo(long_rel)
+        ti.size = len(body)
+        tf.addfile(ti, io.BytesIO(body))
+    tar_path = tmp_path / "gnulong.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+
+    t_ok = tmp_path / "stage_ok"
+    t_ok.mkdir()
+    _extract_safely(tar_path, t_ok, max_bytes=4096)
+    assert (t_ok / long_rel).read_bytes() == body
+
+    monkeypatch.setattr(routes_import, "_MAX_TAR_EXTENDED_HEADER_BYTES", 32)
+    t_cap = tmp_path / "stage_cap"
+    t_cap.mkdir()
+    with pytest.raises(BadRequest) as exc_cap:
+        _extract_safely(tar_path, t_cap, max_bytes=4096)
+    assert exc_cap.value.code == "import_too_large"
+
+    # Direct verification of GNU sparse pre-parse hooks (old-style, 0.0, 0.1).
+    bti = routes_import._BoundedTarInfo("sources/sp.md")
+    with pytest.raises(routes_import._UnsupportedTarMember):
+        bti._proc_sparse(None)  # type: ignore[arg-type]
+    with pytest.raises(routes_import._UnsupportedTarMember):
+        bti._proc_gnusparse_00(bti, [])
+    with pytest.raises(routes_import._UnsupportedTarMember):
+        bti._proc_gnusparse_01(bti, {})
+
+
+def test_bounded_decompressed_stream_and_defensive_extract_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover defensive extraction branches: pre-exceeded stream limit,
+    negative member size, unreadable extractfile, and mkdir collisions."""
+    import gzip
+
+    from dikw_core.server import routes_import
+
+    # 1. _BoundedDecompressedStream.read when already over limit (remaining < 0).
+    gz_buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=gz_buf, mode="wb") as gz:
+        gz.write(b"hello")
+    gz_buf.seek(0)
+    with gzip.GzipFile(fileobj=gz_buf, mode="rb") as gz:
+        stream = routes_import._BoundedDecompressedStream(gz, limit=2)
+        stream._read = 3
+        with pytest.raises(routes_import._DecompressedQuotaExceeded):
+            stream.read(1)
+
+    # 2. Defensive guard when member.size < 0 -> tar_invalid.
+    p_small = tmp_path / "small.tar.gz"
+    p_small.write_bytes(tar_bytes({"sources/doc.md": b"hi"}))
+    t_neg = tmp_path / "stage_neg"
+    t_neg.mkdir()
+    real_check_member = routes_import._check_member
+
+    def _neg_size_check(member: tarfile.TarInfo, target: Path) -> Path:
+        dest = real_check_member(member, target)
+        member.size = -1
+        return dest
+
+    monkeypatch.setattr(routes_import, "_check_member", _neg_size_check)
+    with pytest.raises(BadRequest) as e_neg:
+        _extract_safely(p_small, t_neg, max_bytes=4096)
+    assert e_neg.value.code == "tar_invalid"
+    monkeypatch.undo()
+
+    # 3. tf.extractfile returning None -> tar_invalid.
+    t_none = tmp_path / "stage_none"
+    t_none.mkdir()
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", lambda self, m: None)
+    with pytest.raises(BadRequest) as e_none:
+        _extract_safely(p_small, t_none, max_bytes=4096)
+    assert e_none.value.code == "tar_invalid"
+    monkeypatch.undo()
+
+    # 4. dest.mkdir and dest.parent.mkdir raising NotADirectoryError -> tar_invalid.
+    dir_buf = io.BytesIO()
+    with tarfile.open(fileobj=dir_buf, mode="w:gz") as tf:
+        d = tarfile.TarInfo("sources/sub")
+        d.type = tarfile.DIRTYPE
+        tf.addfile(d)
+    p_dir = tmp_path / "dir.tar.gz"
+    p_dir.write_bytes(dir_buf.getvalue())
+    t_dir = tmp_path / "stage_dir"
+    t_dir.mkdir()
+
+    def _raise_not_dir(*args: Any, **kwargs: Any) -> None:
+        raise NotADirectoryError("conflict")
+
+    monkeypatch.setattr(Path, "mkdir", _raise_not_dir)
+    with pytest.raises(BadRequest) as e_dir:
+        _extract_safely(p_dir, t_dir, max_bytes=4096)
+    assert e_dir.value.code == "tar_invalid"
+
+    t_file = tmp_path / "stage_file"
+    monkeypatch.undo()
+    t_file.mkdir()
+    monkeypatch.setattr(Path, "mkdir", _raise_not_dir)
+    with pytest.raises(BadRequest) as e_file:
+        _extract_safely(p_small, t_file, max_bytes=4096)
+    assert e_file.value.code == "tar_invalid"
+
+
+def test_extract_safely_preserves_filtered_mode_and_mtime(
+    tmp_path: Path,
+) -> None:
+    """Streaming extraction must preserve data-filtered file permissions
+    (e.g. keeping ``0o600`` private and stripping setuid/go+w bits) and
+    original modification timestamps."""
+    import stat
+    import sys
+
+    buf = io.BytesIO()
+    target_mtime = 1700000000
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        priv = tarfile.TarInfo("sources/private.md")
+        priv_body = b"# secret\n"
+        priv.size = len(priv_body)
+        priv.mode = 0o600
+        priv.mtime = target_mtime
+        tf.addfile(priv, io.BytesIO(priv_body))
+
+        suid = tarfile.TarInfo("sources/suid.md")
+        suid_body = b"# script\n"
+        suid.size = len(suid_body)
+        suid.mode = 0o4777
+        suid.mtime = target_mtime + 10
+        tf.addfile(suid, io.BytesIO(suid_body))
+
+    tar_path = tmp_path / "meta.tar.gz"
+    tar_path.write_bytes(buf.getvalue())
+    target = tmp_path / "stage_meta"
+    target.mkdir()
+
+    _extract_safely(tar_path, target, max_bytes=4096)
+
+    priv_st = (target / "sources" / "private.md").stat()
+    assert int(priv_st.st_mtime) == target_mtime
+
+    suid_st = (target / "sources" / "suid.md").stat()
+    assert int(suid_st.st_mtime) == target_mtime + 10
+
+    if sys.platform != "win32":
+        assert stat.S_IMODE(priv_st.st_mode) == 0o600
+        assert stat.S_IMODE(suid_st.st_mode) == 0o755

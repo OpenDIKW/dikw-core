@@ -19,12 +19,18 @@ this file keeps the dispatch decision unit-testable.
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from dikw_core.server import synth_op
 from dikw_core.server.errors import BadRequest
 from dikw_core.server.synth_op import _resolve_eval_modes, _resolve_judge_sample
+
+from ..fakes import FakeEmbeddings
+from .conftest import wait_task_terminal
 
 
 def test_resolve_eval_modes_defaults_to_retrieval_only_on_synth_dataset() -> None:
@@ -77,3 +83,41 @@ def test_resolve_judge_sample_passes_through_positive_int_and_none() -> None:
 def test_resolve_judge_sample_rejects_nonpositive() -> None:
     with pytest.raises(BadRequest):
         _resolve_judge_sample(0)
+
+
+@pytest.mark.asyncio
+async def test_http_eval_rejects_dataset_with_escaping_name(
+    server_client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``POST /v1/eval`` against a dataset whose ``dataset.yaml`` uses an
+    absolute or traversing ``name`` must fail with ``dataset_not_found``
+    without writing anything to the escaped target."""
+    monkeypatch.setattr(synth_op, "build_embedder", lambda _cfg: FakeEmbeddings())
+    escape_target = tmp_path / "escaped-target"
+
+    ds = tmp_path / "evil-ds"
+    (ds / "corpus").mkdir(parents=True)
+    (ds / "corpus" / "alpha.md").write_text("# Alpha\nhello\n", encoding="utf-8")
+    (ds / "dataset.yaml").write_text(
+        f"name: {str(escape_target)!r}\n"
+        "thresholds:\n"
+        "  hit_at_3: 0.5\n",
+        encoding="utf-8",
+    )
+    (ds / "queries.yaml").write_text(
+        "queries:\n  - q: alpha\n    expect_any: [alpha]\n",
+        encoding="utf-8",
+    )
+
+    resp = await server_client.post(
+        "/v1/eval",
+        json={"dataset": str(ds), "cache_mode": "read_write"},
+    )
+    assert resp.status_code == 200, resp.text
+    task_id = resp.json()["task_id"]
+    body = await wait_task_terminal(server_client, task_id)
+    assert body["status"] == "failed", body
+    assert "invalid dataset name" in body["error"]["message"]
+    assert not escape_target.exists()
