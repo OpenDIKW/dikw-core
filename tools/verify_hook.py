@@ -276,6 +276,7 @@ _FIND_MUTATING_FLAGS = frozenset(
     {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
 )
 _RUFF_MUTATING_FLAGS = frozenset({"--fix", "--fix-only", "--unsafe-fixes", "--add-noqa"})
+_PYTEST_MUTATING_FLAGS = frozenset({"--junitxml", "--junit-xml"})
 _PATCH_FILE_HEADER_RE = re.compile(
     r"^(?:\*\*\*\s+(?:Add|Update|Delete)\s+File:\s+|\*\*\*\s+Move to:\s+)(.+?)\s*$",
     re.MULTILINE,
@@ -311,6 +312,7 @@ class SessionState:
     has_baseline: bool = False
     baseline_head_sha: str = ""
     baseline_digests: dict[str, str] = field(default_factory=dict)
+    baseline_created_at: str = ""
     touched_paths: list[str] = field(default_factory=list)
     ran_shell_mutator: bool = False
     commit_blocks: int = 0
@@ -362,7 +364,7 @@ class TriggerReport:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(tz=UTC).replace(microsecond=0).isoformat()
+    return datetime.now(tz=UTC).isoformat()
 
 
 def _parse_iso_timestamp(raw: str) -> datetime | None:
@@ -941,6 +943,46 @@ def _parse_git_segment(
     return None, (work_tree or effective_dir), [], uses_custom_git_env
 
 
+def _git_effective_cwd(
+    tokens: list[str], base_dir: Path, *, windows_names: bool = False
+) -> Path:
+    """Return Git's effective directory after applying global ``-C`` options."""
+    rest, _ = _strip_env_prefix(tokens)
+    if not rest:
+        return base_dir
+    executable = rest[0]
+    is_git = (
+        PureWindowsPath(executable).name.casefold() in {"git", "git.exe"}
+        if windows_names
+        else Path(executable).name == "git"
+    )
+    if not is_git:
+        return base_dir
+
+    idx = 1
+    effective_dir = base_dir
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "-C" and idx + 1 < len(rest):
+            arg = Path(rest[idx + 1])
+            effective_dir = arg if arg.is_absolute() else (effective_dir / arg)
+            idx += 2
+            continue
+        if tok.startswith("-C") and len(tok) > 2:
+            arg = Path(tok[2:])
+            effective_dir = arg if arg.is_absolute() else (effective_dir / arg)
+            idx += 1
+            continue
+        if tok in _GIT_FLAGS_WITH_ARG:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return effective_dir
+    return effective_dir
+
+
 @dataclass(frozen=True)
 class _ParsedCommitArgs:
     read_only: bool
@@ -1151,6 +1193,8 @@ def find_commit_invocations(
             seg, cwd, windows_names=windows_names
         )
         resolved_target = target_dir.resolve() if target_dir.is_absolute() else target_dir
+        git_cwd = _git_effective_cwd(seg, cwd, windows_names=windows_names)
+        resolved_git_cwd = git_cwd.resolve() if git_cwd.is_absolute() else git_cwd
         if subcmd == "commit":
             parsed = _parse_commit_args(sub_args, has_shell_redirection=has_input_redir)
             if parsed.read_only:
@@ -1166,7 +1210,7 @@ def find_commit_invocations(
                     preceded_by_selective_stage=resolved_target in selective_staged_dirs,
                     sub_args=tuple(sub_args),
                     heredoc_stdin=heredoc_stdin,
-                    command_cwd=cwd,
+                    command_cwd=resolved_git_cwd,
                 )
             )
             continue
@@ -1261,6 +1305,13 @@ def find_gate_change_label_attempt(command: str, *, windows_shell: bool = False)
     return None
 
 
+def _is_readonly_pytest_args(args: list[str]) -> bool:
+    return not any(
+        tok in _PYTEST_MUTATING_FLAGS or tok.startswith(("--junitxml=", "--junit-xml="))
+        for tok in args
+    )
+
+
 def _is_readonly_shell_segment(tokens: list[str], *, windows_names: bool = False) -> bool:
     """Strict allowlist of non-mutating shell commands for Stop attribution."""
     if not tokens or _segment_has_output_redirection(tokens):
@@ -1308,8 +1359,10 @@ def _is_readonly_shell_segment(tokens: list[str], *, windows_names: bool = False
                 tok in {"-o", "--output"} or tok.startswith("--output=") for tok in sub_args
             )
         return False
-    if cmd in {"pytest", "pytest.exe", "mypy", "mypy.exe"}:
+    if cmd in {"mypy", "mypy.exe"}:
         return True
+    if cmd in {"pytest", "pytest.exe"}:
+        return _is_readonly_pytest_args(args)
     if cmd in {"ruff", "ruff.exe"}:
         if not args or args[0] != "check":
             return False
@@ -1319,8 +1372,10 @@ def _is_readonly_shell_segment(tokens: list[str], *, windows_names: bool = False
     if cmd in {"python", "python3", "python.exe", "python3.exe"}:
         if len(args) >= 2 and args[0] == "-m":
             mod = args[1]
-            if mod in {"pytest", "mypy"}:
+            if mod == "mypy":
                 return True
+            if mod == "pytest":
+                return _is_readonly_pytest_args(args[2:])
             if mod == "ruff":
                 return (
                     len(args) >= 3
@@ -1590,9 +1645,7 @@ def compute_tree_digests(repo_root: Path) -> tuple[str, dict[str, str]]:
     return head_sha, digests
 
 
-def compute_tree_fingerprint(repo_root: Path) -> tuple[str, str]:
-    """Return ``(head_sha, fingerprint)`` invariant under ``git add`` (incl. renames)."""
-    head_sha, digests = compute_tree_digests(repo_root)
+def _fingerprint_from_digests(head_sha: str, digests: dict[str, str]) -> str:
     digest = hashlib.sha256()
     digest.update(head_sha.encode("utf-8"))
     digest.update(b"\n")
@@ -1601,7 +1654,13 @@ def compute_tree_fingerprint(repo_root: Path) -> tuple[str, str]:
         digest.update(b"\x00")
         digest.update(val.encode("utf-8", errors="surrogateescape"))
         digest.update(b"\n")
-    return head_sha, digest.hexdigest()
+    return digest.hexdigest()
+
+
+def compute_tree_fingerprint(repo_root: Path) -> tuple[str, str]:
+    """Return ``(head_sha, fingerprint)`` invariant under ``git add`` (incl. renames)."""
+    head_sha, digests = compute_tree_digests(repo_root)
+    return head_sha, _fingerprint_from_digests(head_sha, digests)
 
 
 def _partially_staged_paths(repo_root: Path) -> list[str] | None:
@@ -1643,7 +1702,12 @@ def write_stamp(
     return payload
 
 
-def verify_stamp(repo_root: Path, *, check_staged_parity: bool = True) -> tuple[bool, str]:
+def verify_stamp(
+    repo_root: Path,
+    *,
+    check_staged_parity: bool = True,
+    snapshot: tuple[str, str] | None = None,
+) -> tuple[bool, str]:
     """Return ``(ok, reason)`` checking whether the saved stamp matches the tree."""
     stamp_path = repo_root / STAMP_REL
     if not stamp_path.is_file():
@@ -1655,7 +1719,7 @@ def verify_stamp(repo_root: Path, *, check_staged_parity: bool = True) -> tuple[
     if not isinstance(data, dict):
         return False, "malformed verification stamp"
 
-    head_sha, fingerprint = compute_tree_fingerprint(repo_root)
+    head_sha, fingerprint = snapshot if snapshot is not None else compute_tree_fingerprint(repo_root)
     if data.get("head_sha") != head_sha:
         return False, "verification stamp is stale (HEAD changed since last check)"
     if data.get("tree_fingerprint") != fingerprint:
@@ -1706,6 +1770,7 @@ def _load_session_file(path: Path) -> SessionState | None:
         has_baseline=bool(raw.get("has_baseline", False)),
         baseline_head_sha=str(raw.get("baseline_head_sha", "")),
         baseline_digests=digests,
+        baseline_created_at=str(raw.get("baseline_created_at", "")),
         touched_paths=touched,
         ran_shell_mutator=bool(raw.get("ran_shell_mutator", False)),
         commit_blocks=int(raw.get("commit_blocks", 0))
@@ -1733,6 +1798,7 @@ def _save_session(repo_root: Path, session: SessionState) -> None:
         "has_baseline": session.has_baseline,
         "baseline_head_sha": session.baseline_head_sha,
         "baseline_digests": session.baseline_digests,
+        "baseline_created_at": session.baseline_created_at,
         "touched_paths": sorted(set(session.touched_paths)),
         "ran_shell_mutator": session.ran_shell_mutator,
         "commit_blocks": session.commit_blocks,
@@ -1793,7 +1859,7 @@ def _write_needs_human(
     fingerprint: str,
     reasons: list[str],
     effective_delta: set[str],
-) -> None:
+) -> bool:
     delta_lines = "\n".join(f"- `{p}`" for p in sorted(effective_delta)) or "- (none)"
     reason_lines = "\n".join(f"- {r}" for r in reasons) or "- verification gate circuit breaker"
     content = (
@@ -1807,8 +1873,11 @@ def _write_needs_human(
         "## Unverified working-tree delta\n\n"
         f"{delta_lines}\n"
     )
-    with contextlib.suppress(OSError):
+    try:
         _atomic_write_text(repo_root / NEEDS_HUMAN_REL, content)
+    except OSError:
+        return False
+    return True
 
 
 # ---- checks.json loading, locked gate detection & AST test integrity -----
@@ -2203,10 +2272,13 @@ def scan_test_integrity(
 
 
 def evaluate_triggers(
-    repo_root: Path, *, explicit_base: str | None = None
+    repo_root: Path,
+    *,
+    explicit_base: str | None = None,
+    snapshot: tuple[str, str] | None = None,
 ) -> TriggerReport:
     """Compute triggered checks, gate-machinery locks, and AST test integrity."""
-    head_sha, fp = compute_tree_fingerprint(repo_root)
+    head_sha, fp = snapshot if snapshot is not None else compute_tree_fingerprint(repo_root)
     fp12 = fp[:12]
     base_sha = resolve_base_sha(repo_root, explicit_base)
     changed_paths = collect_changed_paths(repo_root, base_sha)
@@ -2287,7 +2359,19 @@ def _extract_e2e_proof_candidates(e2e_text: str) -> list[str]:
             seen.add(cleaned)
             candidates.append(cleaned)
 
-    for m in _PROOF_PATH_RE.finditer(e2e_text):
+    # First extract complete backtick-quoted proof paths (preserving spaces in filenames)
+    # and mask their spans so `_PROOF_PATH_RE` cannot emit truncated bare fragments.
+    masked_chars = list(e2e_text)
+    for m in _BACKTICK_TOKEN_RE.finditer(e2e_text):
+        for i in range(m.start(), m.end()):
+            masked_chars[i] = " "
+        tok = m.group(1).strip()
+        norm_tok = tok.replace("\\", "/")
+        if norm_tok.startswith((".verify/proof/", "./.verify/proof/")):
+            _add(tok)
+
+    outside_backticks = "".join(masked_chars)
+    for m in _PROOF_PATH_RE.finditer(outside_backticks):
         _add(m.group(0))
 
     for line in e2e_text.splitlines():
@@ -2298,7 +2382,10 @@ def _extract_e2e_proof_candidates(e2e_text: str) -> list[str]:
         bt_only = _BACKTICK_TOKEN_RE.fullmatch(body)
         if bt_only:
             tok = bt_only.group(1).strip()
-            if ("/" in tok or "\\" in tok) and " " not in tok:
+            norm_tok = tok.replace("\\", "/")
+            if ("/" in tok or "\\" in tok) and not norm_tok.startswith(("http://", "https://")) and (
+                " " not in tok or norm_tok.startswith(("/", "./", "../", ".verify/"))
+            ):
                 _add(tok)
             continue
         if ("/" in body or "\\" in body) and " " not in body and not body.startswith(("http://", "https://")):
@@ -2342,7 +2429,10 @@ def _validate_proof_path(repo_root: Path, raw_path: str, fp12: str) -> tuple[boo
 
 
 def verify_evidence_detailed(
-    repo_root: Path, *, explicit_base: str | None = None
+    repo_root: Path,
+    *,
+    explicit_base: str | None = None,
+    snapshot: tuple[str, str] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Validate ``.verify/evidence.md`` against current tree, triggers, and proof freshness."""
     ev_path = repo_root / EVIDENCE_REL
@@ -2361,7 +2451,7 @@ def verify_evidence_detailed(
         return False, f".verify/evidence.md VERDICT must be PASS (got {verdict or 'missing'!r})", {}
 
     try:
-        report = evaluate_triggers(repo_root, explicit_base=explicit_base)
+        report = evaluate_triggers(repo_root, explicit_base=explicit_base, snapshot=snapshot)
     except ValueError as exc:
         return False, str(exc), {}
 
@@ -2479,12 +2569,21 @@ def verify_evidence_detailed(
     )
 
 
-def verify_evidence(repo_root: Path, *, explicit_base: str | None = None) -> tuple[bool, str]:
-    ok, reason, _ = verify_evidence_detailed(repo_root, explicit_base=explicit_base)
+def verify_evidence(
+    repo_root: Path,
+    *,
+    explicit_base: str | None = None,
+    snapshot: tuple[str, str] | None = None,
+) -> tuple[bool, str]:
+    ok, reason, _ = verify_evidence_detailed(
+        repo_root, explicit_base=explicit_base, snapshot=snapshot
+    )
     return ok, reason
 
 
-def verify_stop_blocked(repo_root: Path) -> tuple[bool, str]:
+def verify_stop_blocked(
+    repo_root: Path, *, snapshot: tuple[str, str] | None = None
+) -> tuple[bool, str]:
     """Allow Stop escalation only for matching ``VERDICT: BLOCKED`` + ``NEEDS-HUMAN.md``."""
     ev_path = repo_root / EVIDENCE_REL
     nh_path = repo_root / NEEDS_HUMAN_REL
@@ -2502,7 +2601,7 @@ def verify_stop_blocked(repo_root: Path) -> tuple[bool, str]:
     if verdict != "BLOCKED":
         return False, f"VERDICT is {verdict or 'missing'!r}, not BLOCKED"
 
-    head_sha, fp = compute_tree_fingerprint(repo_root)
+    head_sha, fp = snapshot if snapshot is not None else compute_tree_fingerprint(repo_root)
     if fields.get("HEAD-SHA", "").strip().strip("`") != head_sha:
         return False, "BLOCKED evidence HEAD-SHA mismatch"
     if fields.get("TREE-FINGERPRINT", "").strip().strip("`") != fp:
@@ -3055,6 +3154,7 @@ def _ensure_session_baseline(target_root: Path, session: SessionState, client: s
         session.has_baseline = True
         session.baseline_head_sha = head_sha
         session.baseline_digests = digests
+        session.baseline_created_at = _utc_now_iso()
     if session.client == "unknown" and client != "unknown":
         session.client = client
 
@@ -3178,9 +3278,10 @@ def _handle_session_start(repo_root: Path, client: str) -> int:
         raw = sys.stdin.read()
         payload: dict[str, Any] = {}
         if raw.strip():
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                payload = parsed
+            with contextlib.suppress(json.JSONDecodeError):
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    payload = parsed
         target_root = _resolve_hook_target_root(repo_root, payload)
         if target_root is None:
             return 0
@@ -3196,12 +3297,14 @@ def _handle_session_start(repo_root: Path, client: str) -> int:
         sess.has_baseline = True
         sess.baseline_head_sha = head_sha
         sess.baseline_digests = digests
+        sess.baseline_created_at = _utc_now_iso()
         sess.touched_paths = []
         sess.ran_shell_mutator = False
         sess.stop_blocks = 0
         _save_session(target_root, sess)
-    except BaseException:
-        pass
+    except Exception as exc:
+        print(f"verify-hook: {client}-session-start failed: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -3347,6 +3450,20 @@ def _stop_block(client: str, reason: str) -> int:
     return 0
 
 
+def _other_can_account_for_delta(sess: SessionState, other: SessionState) -> bool:
+    """Return True iff ``other`` was active after ``sess``'s baseline (and any later shell mutator)."""
+    other_ts = _parse_iso_timestamp(other.updated_at)
+    if sess.has_baseline:
+        base_ts = _parse_iso_timestamp(sess.baseline_created_at)
+        if base_ts is not None and other_ts is not None and other_ts <= base_ts:
+            return False
+    if sess.ran_shell_mutator:
+        self_ts = _parse_iso_timestamp(sess.updated_at)
+        if self_ts is not None and other_ts is not None and other_ts < self_ts:
+            return False
+    return True
+
+
 def _handle_stop_inner(repo_root: Path, mode: GateMode | None, client: str) -> int:
     effective_mode = resolve_mode(mode)
     if effective_mode == "off":
@@ -3383,32 +3500,52 @@ def _handle_stop_inner(repo_root: Path, mode: GateMode | None, client: str) -> i
     session_id = str(raw_sid or "default")
 
     head_sha, current_digests = compute_tree_digests(target_root)
+    current_fp = _fingerprint_from_digests(head_sha, current_digests)
+    snapshot = (head_sha, current_fp)
     sess = _load_session(target_root, session_id, client=client)
     others = _load_active_other_sessions(target_root, session_id)
+    accountable_others = [o for o in others if _other_can_account_for_delta(sess, o)]
 
-    # Compute effective_delta attributed to this session.
-    effective_delta: set[str]
-    if not current_digests or (
+    other_touched: set[str] = set()
+    for other in accountable_others:
+        other_touched.update(other.touched_paths)
+    other_touched -= set(sess.touched_paths)
+    any_other_shell_mutator = any(other.ran_shell_mutator for other in accountable_others)
+
+    is_readonly_verified_client = (
         not sess.touched_paths
         and not sess.ran_shell_mutator
         and client in _VERIFIED_EDIT_HOOK_CLIENTS
-    ):
+    )
+
+    # Compute effective_delta attributed to this session.
+    effective_delta: set[str]
+    if is_readonly_verified_client:
         effective_delta = set()
     elif sess.has_baseline:
-        all_keys = current_digests.keys() | sess.baseline_digests.keys()
-        raw_delta = {p for p in all_keys if current_digests.get(p) != sess.baseline_digests.get(p)}
-        other_touched: set[str] = set()
-        for other in others:
-            other_touched.update(other.touched_paths)
-        other_touched -= set(sess.touched_paths)
-        any_other_shell_mutator = any(other.ran_shell_mutator for other in others)
+        if head_sha != sess.baseline_head_sha:
+            # HEAD moved (e.g. a compliant `git commit` gated by PreToolUse).
+            # Paths clean in the new HEAD are covered by that commit; only paths
+            # still dirty in `current_digests` differing from baseline need Stop proof.
+            raw_delta = {
+                p for p in current_digests if current_digests[p] != sess.baseline_digests.get(p)
+            }
+        else:
+            # HEAD unchanged: compare union of keys so removals of baseline WIP files
+            # are also detected even when `current_digests` becomes empty.
+            all_keys = current_digests.keys() | sess.baseline_digests.keys()
+            raw_delta = {
+                p for p in all_keys if current_digests.get(p) != sess.baseline_digests.get(p)
+            }
         rem = raw_delta - other_touched
         if rem and not sess.touched_paths and not sess.ran_shell_mutator and any_other_shell_mutator:
             effective_delta = set()
         else:
             effective_delta = rem
-    elif sess.ran_shell_mutator:
-        effective_delta = set(current_digests.keys())
+    elif sess.ran_shell_mutator or client not in _VERIFIED_EDIT_HOOK_CLIENTS:
+        # Missing SessionStart baseline: fail closed on unattributed dirty files for
+        # shell mutators and clients like Codex where `apply_patch` may bypass PreToolUse.
+        effective_delta = set(current_digests.keys()) - other_touched
     else:
         effective_delta = set(sess.touched_paths) & set(current_digests.keys())
 
@@ -3418,6 +3555,7 @@ def _handle_stop_inner(repo_root: Path, mode: GateMode | None, client: str) -> i
         sess.has_baseline = True
         sess.baseline_head_sha = head_sha
         sess.baseline_digests = current_digests
+        sess.baseline_created_at = _utc_now_iso()
         sess.touched_paths = []
         sess.ran_shell_mutator = False
         sess.stop_blocks = 0
@@ -3429,44 +3567,55 @@ def _handle_stop_inner(repo_root: Path, mode: GateMode | None, client: str) -> i
     if payload.get(cont_key) is False:
         sess.stop_blocks = 0
 
-    stamp_ok, stamp_reason = verify_stamp(target_root, check_staged_parity=False)
-    ev_ok, ev_reason = verify_evidence(target_root)
+    stamp_ok, stamp_reason = verify_stamp(
+        target_root, check_staged_parity=False, snapshot=snapshot
+    )
+    ev_ok, ev_reason = verify_evidence(target_root, snapshot=snapshot)
     if stamp_ok and ev_ok:
-        sess.client = client
-        sess.has_baseline = True
-        sess.baseline_head_sha = head_sha
-        sess.baseline_digests = current_digests
-        sess.touched_paths = []
-        sess.ran_shell_mutator = False
-        sess.stop_blocks = 0
-        _save_session(target_root, sess)
-        _append_gate_log(
-            target_root,
-            {
-                "timestamp": _utc_now_iso(),
-                "event": "stop-pass",
-                "mode": effective_mode,
-                "session_id": session_id,
-                "client": client,
-            },
-        )
-        return _stop_allow(client)
+        post_head, post_digests = compute_tree_digests(target_root)
+        if (post_head, _fingerprint_from_digests(post_head, post_digests)) == snapshot:
+            sess.client = client
+            sess.has_baseline = True
+            sess.baseline_head_sha = head_sha
+            sess.baseline_digests = current_digests
+            sess.baseline_created_at = _utc_now_iso()
+            sess.touched_paths = []
+            sess.ran_shell_mutator = False
+            sess.stop_blocks = 0
+            _save_session(target_root, sess)
+            _append_gate_log(
+                target_root,
+                {
+                    "timestamp": _utc_now_iso(),
+                    "event": "stop-pass",
+                    "mode": effective_mode,
+                    "session_id": session_id,
+                    "client": client,
+                },
+            )
+            return _stop_allow(client)
+        stamp_ok = False
+        stamp_reason = "working tree changed during Stop verification; re-run dikw-core-verify"
 
-    blocked_ok, _ = verify_stop_blocked(target_root)
+    blocked_ok, _ = verify_stop_blocked(target_root, snapshot=snapshot)
     if blocked_ok:
-        sess.stop_blocks = 0
-        _save_session(target_root, sess)
-        _append_gate_log(
-            target_root,
-            {
-                "timestamp": _utc_now_iso(),
-                "event": "stop-blocked-escalation",
-                "mode": effective_mode,
-                "session_id": session_id,
-                "client": client,
-            },
-        )
-        return _stop_allow(client)
+        post_head, post_digests = compute_tree_digests(target_root)
+        if (post_head, _fingerprint_from_digests(post_head, post_digests)) == snapshot:
+            sess.stop_blocks = 0
+            _save_session(target_root, sess)
+            _append_gate_log(
+                target_root,
+                {
+                    "timestamp": _utc_now_iso(),
+                    "event": "stop-blocked-escalation",
+                    "mode": effective_mode,
+                    "session_id": session_id,
+                    "client": client,
+                },
+            )
+            return _stop_allow(client)
+        stamp_ok = False
+        stamp_reason = "working tree changed during Stop escalation check"
 
     reasons: list[str] = []
     if not stamp_ok:
@@ -3500,11 +3649,10 @@ def _handle_stop_inner(repo_root: Path, mode: GateMode | None, client: str) -> i
         return _stop_allow(client)
 
     if sess.stop_blocks >= MAX_STOP_BLOCKS:
-        _, fp = compute_tree_fingerprint(target_root)
-        _write_needs_human(
+        saved = _write_needs_human(
             target_root,
             head_sha=head_sha,
-            fingerprint=fp,
+            fingerprint=current_fp,
             reasons=reasons,
             effective_delta=effective_delta,
         )
@@ -3514,17 +3662,25 @@ def _handle_stop_inner(repo_root: Path, mode: GateMode | None, client: str) -> i
             target_root,
             {
                 "timestamp": _utc_now_iso(),
-                "event": "stop-circuit-breaker",
+                "event": "stop-circuit-breaker" if saved else "stop-circuit-breaker-write-failed",
                 "mode": effective_mode,
                 "session_id": session_id,
                 "client": client,
+                "needs_human_saved": saved,
             },
         )
-        print(
-            f"[verify-stop:enforce] circuit breaker tripped after {MAX_STOP_BLOCKS} blocks; "
-            "wrote .verify/NEEDS-HUMAN.md and allowing stop.",
-            file=sys.stderr,
-        )
+        if saved:
+            print(
+                f"[verify-stop:enforce] circuit breaker tripped after {MAX_STOP_BLOCKS} blocks; "
+                "wrote .verify/NEEDS-HUMAN.md and allowing stop.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"[verify-stop:enforce] circuit breaker tripped after {MAX_STOP_BLOCKS} blocks; "
+                "FAILED to save .verify/NEEDS-HUMAN.md (allowing stop fail-open).",
+                file=sys.stderr,
+            )
         return _stop_allow(client)
 
     sess.stop_blocks += 1
@@ -3557,6 +3713,17 @@ def _handle_stop(repo_root: Path, mode: GateMode | None, client: str) -> int:
 # ---- CI gate-integrity check ---------------------------------------------
 
 
+def _resolve_commit_range_base(repo_root: Path, base_sha: str, head_sha: str) -> str:
+    """Resolve the merge-base matching ``git diff base_sha...head_sha`` content comparisons."""
+    try:
+        mb = _git(repo_root, ["merge-base", base_sha, head_sha]).decode("utf-8").strip()
+        if mb:
+            return mb
+    except subprocess.CalledProcessError:
+        pass
+    return base_sha
+
+
 def evaluate_ci_gate_check(
     repo_root: Path,
     *,
@@ -3564,15 +3731,22 @@ def evaluate_ci_gate_check(
     head_sha: str,
     pr_author: str = "",
     head_ref: str = "",
+    head_repo: str = "",
+    base_repo: str = "",
     has_gate_change_label: bool = False,
 ) -> tuple[bool, list[str], list[str]]:
     """Run PR-level gate-integrity & commit-trailer checks strictly from git objects."""
     changed_paths = _collect_commit_range_changed_paths(repo_root, base_sha, head_sha)
+    comparison_base = _resolve_commit_range_base(repo_root, base_sha, head_sha)
     failures: list[str] = []
     notes: list[str] = []
 
-    gate_touched = detect_gate_touches(repo_root, base_sha, changed_paths, head_ref=head_sha)
-    violations, _ = scan_test_integrity(repo_root, base_sha, changed_paths, head_ref=head_sha)
+    gate_touched = detect_gate_touches(
+        repo_root, comparison_base, changed_paths, head_ref=head_sha
+    )
+    violations, _ = scan_test_integrity(
+        repo_root, comparison_base, changed_paths, head_ref=head_sha
+    )
 
     if gate_touched and not has_gate_change_label:
         failures.append(
@@ -3586,9 +3760,15 @@ def evaluate_ci_gate_check(
             f"or `gate-change` label: {sample_list}"
         )
 
-    is_dependabot = pr_author == "dependabot[bot]"
-    is_docker_bump = bool(_DOCKER_RELEASE_BRANCH_RE.fullmatch(head_ref)) and (
-        set(changed_paths) == {"examples/docker/Dockerfile"}
+    same_repo = (not head_repo and not base_repo) or (
+        bool(head_repo) and head_repo.casefold() == base_repo.casefold()
+    )
+    is_dependabot = same_repo and pr_author in {"dependabot[bot]", "app/dependabot"}
+    is_docker_bump = (
+        same_repo
+        and pr_author in {"github-actions[bot]", "app/github-actions"}
+        and bool(_DOCKER_RELEASE_BRANCH_RE.fullmatch(head_ref))
+        and (set(changed_paths) == {"examples/docker/Dockerfile"})
     )
 
     if is_dependabot:
@@ -3734,6 +3914,8 @@ def main(argv: list[str] | None = None) -> int:
     ci_p.add_argument("--head-sha", required=True)
     ci_p.add_argument("--pr-author", default="")
     ci_p.add_argument("--head-ref", default="")
+    ci_p.add_argument("--head-repo", default="")
+    ci_p.add_argument("--base-repo", default="")
     ci_p.add_argument("--has-gate-change-label", action="store_true")
 
     args = parser.parse_args(argv)
@@ -3803,6 +3985,8 @@ def main(argv: list[str] | None = None) -> int:
                 head_sha=args.head_sha,
                 pr_author=args.pr_author,
                 head_ref=args.head_ref,
+                head_repo=args.head_repo,
+                base_repo=args.base_repo,
                 has_gate_change_label=args.has_gate_change_label,
             )
         except (ValueError, subprocess.CalledProcessError) as exc:

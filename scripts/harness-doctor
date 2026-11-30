@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Check and generate this worktree's coding-agent adapters (Python 3.12+, stdlib)."""
 
-import contextlib
 import json
 import os
 import re
@@ -431,9 +430,9 @@ def receipt(problems):
 def forward_session_start(root, client, raw_stdin):
     verify_hook = root / "tools" / "verify_hook.py"
     if not verify_hook.is_file():
-        return
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(
+        return None
+    try:
+        proc = subprocess.run(
             [
                 sys.executable,
                 str(verify_hook),
@@ -449,6 +448,17 @@ def forward_session_start(root, client, raw_stdin):
             timeout=5,
             check=False,
         )
+        if proc.returncode != 0:
+            return (
+                f"verify-hook {client}-session-start exited with code {proc.returncode}; "
+                "session baseline not initialized"
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (
+            f"verify-hook {client}-session-start failed ({type(exc).__name__}); "
+            "session baseline not initialized"
+        )
+    return None
 
 
 def main(args):
@@ -495,7 +505,9 @@ def main(args):
     message = receipt(problems)
     if client:
         if root is not None:
-            forward_session_start(root, client, raw_stdin)
+            init_warn = forward_session_start(root, client, raw_stdin)
+            if init_warn:
+                message += f"\nwarning: {init_warn}"
         if client == "claude":
             message += "\nIf this worktree's AGENTS.md is missing from your project instructions, read it before working."
         response = (

@@ -1716,7 +1716,8 @@ def test_proof_fp12_freshness_and_blocked_vs_in_progress_verdicts(
     )
     assert d_commit.allowed is False
 
-    # Stop allows on VERDICT: BLOCKED + matching NEEDS-HUMAN.md.
+    # Stop blocks without matching NEEDS-HUMAN.md, then allows once VERDICT: BLOCKED +
+    # matching NEEDS-HUMAN.md are written for the post-baseline edit fingerprint.
     edit_p = {
         "session_id": "s-blocked-stop",
         "cwd": str(repo),
@@ -1725,6 +1726,24 @@ def test_proof_fp12_freshness_and_blocked_vs_in_progress_verdicts(
     }
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(edit_p)))
     assert vh.main(["--repo-root", str(repo), "claude-pretool"]) == 0
+    capsys.readouterr()
+
+    # Mutate AFTER PreToolUse recorded the baseline so raw_delta is non-empty.
+    (repo / "src" / "dikw_core" / "mod.py").write_text("v = 3\n", encoding="utf-8")
+    _, post_fp = vh.compute_tree_fingerprint(repo)
+    _write_valid_verification(vh, repo, verdict="BLOCKED")
+    (repo / ".verify" / "NEEDS-HUMAN.md").unlink(missing_ok=True)
+
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"session_id": "s-blocked-stop", "cwd": str(repo)}))
+    )
+    assert vh.main(["--repo-root", str(repo), "--mode", "enforce", "claude-stop"]) == 0
+    blocked_out = json.loads(capsys.readouterr().out)
+    assert blocked_out["decision"] == "block"
+
+    (repo / ".verify" / "NEEDS-HUMAN.md").write_text(
+        f"Blocked on external creds. TREE-FINGERPRINT: {post_fp}\n", encoding="utf-8"
+    )
     monkeypatch.setattr(
         sys, "stdin", io.StringIO(json.dumps({"session_id": "s-blocked-stop", "cwd": str(repo)}))
     )
@@ -1945,3 +1964,252 @@ def test_ci_gate_check_trailers_gate_locks_and_bot_exemptions(tmp_path: Path) ->
     )
     assert ok_doc_bad is False
     assert any("Verified-by" in f for f in fails_doc_bad)
+
+    # Ordinary human author or fork repo on chore/docker-version-* is NOT exempted.
+    ok_human_doc, fails_human_doc, _ = vh.evaluate_ci_gate_check(
+        repo,
+        base_sha=base_sha,
+        head_sha=head_docker_ok,
+        pr_author="alice",
+        head_ref="chore/docker-version-v0.2.8",
+    )
+    assert ok_human_doc is False
+    assert any("Verified-by" in f for f in fails_human_doc)
+
+    ok_fork_doc, fails_fork_doc, _ = vh.evaluate_ci_gate_check(
+        repo,
+        base_sha=base_sha,
+        head_sha=head_docker_ok,
+        pr_author="github-actions[bot]",
+        head_ref="chore/docker-version-v0.2.8",
+        head_repo="attacker/dikw-core",
+        base_repo="OpenDIKW/dikw-core",
+    )
+    assert ok_fork_doc is False
+    assert any("Verified-by" in f for f in fails_fork_doc)
+
+
+def test_review_regressions_git_c_file_post_commit_stop_and_merge_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vh = _load_module()
+    repo = _init_git_repo(tmp_path)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+
+    # 1) Relative `-F` resolves against Git's `-C` directory, not shell `command_cwd`.
+    (repo / "hello.py").write_text("x = 10\n", encoding="utf-8")
+    subprocess.run(["git", "add", "hello.py"], cwd=repo, check=True)
+    _, vb = _write_valid_verification(vh, repo)
+    msg_rel = Path(".verify") / "commit_msg.txt"
+    (repo / msg_rel).write_text(f"feat: via -F\n\nVerified-by: {vb}\n", encoding="utf-8")
+    # Put a decoy message WITHOUT trailer in `outside_dir` to prove `-C` wins.
+    (outside_dir / ".verify").mkdir()
+    (outside_dir / msg_rel).write_text("feat: decoy without trailer\n", encoding="utf-8")
+
+    d_git_c = vh.evaluate_commit_gate(
+        repo,
+        command=f"git -C '{repo}' commit -F .verify/commit_msg.txt",
+        mode="enforce",
+        session_id="s-git-c-f",
+        command_cwd=outside_dir,
+    )
+    assert d_git_c.allowed is True, d_git_c.message
+
+    # 2) Post-commit Stop: session starts with dirty `hello.py` + untracked `notes.txt`,
+    # edits & commits `hello.py` (moving HEAD), then runs Stop -> allows immediately!
+    (repo / "notes.txt").write_text("scratch wip\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"session_id": "s-post-commit", "cwd": str(repo)}))
+    )
+    assert vh.main(["--repo-root", str(repo), "claude-session-start"]) == 0
+    (repo / "hello.py").write_text("x = 11\n", encoding="utf-8")
+    subprocess.run(["git", "add", "hello.py"], cwd=repo, check=True)
+    _, vb2 = _write_valid_verification(vh, repo)
+    commit_cmd = f"git commit -m 'feat: land hello' -m 'Verified-by: {vb2}'"
+    pre_p = {
+        "session_id": "s-post-commit",
+        "cwd": str(repo),
+        "tool_name": "Bash",
+        "tool_input": {"command": commit_cmd},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(pre_p)))
+    assert vh.main(["--repo-root", str(repo), "--mode", "enforce", "claude-pretool"]) == 0
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "feat: land hello", "-m", f"Verified-by: {vb2}"],
+        cwd=repo,
+        check=True,
+    )
+    capsys.readouterr()
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"session_id": "s-post-commit", "cwd": str(repo)}))
+    )
+    assert vh.main(["--repo-root", str(repo), "--mode", "enforce", "claude-stop"]) == 0
+    assert capsys.readouterr().out == ""
+    assert not (repo / ".verify" / "NEEDS-HUMAN.md").exists()
+
+    # 3) Removing baseline untracked WIP while HEAD stays unchanged MUST reach Stop verification.
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"session_id": "s-rm-wip", "cwd": str(repo)}))
+    )
+    assert vh.main(["--repo-root", str(repo), "claude-session-start"]) == 0
+    rm_p = {
+        "session_id": "s-rm-wip",
+        "cwd": str(repo),
+        "tool_name": "Bash",
+        "tool_input": {"command": "rm notes.txt"},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(rm_p)))
+    assert vh.main(["--repo-root", str(repo), "claude-pretool"]) == 0
+    (repo / "notes.txt").unlink()
+    (repo / ".verify" / "evidence.md").unlink(missing_ok=True)
+    capsys.readouterr()
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"session_id": "s-rm-wip", "cwd": str(repo)}))
+    )
+    assert vh.main(["--repo-root", str(repo), "--mode", "enforce", "claude-stop"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "block"
+
+    # 4) Codex without SessionStart baseline fails closed on unattributed dirty tree.
+    (repo / "untracked_codex.py").write_text("z = 1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(json.dumps({"session_id": "s-codex-nobase", "cwd": str(repo)})),
+    )
+    assert vh.main(["--repo-root", str(repo), "--mode", "enforce", "codex-stop"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "block"
+    (repo / "untracked_codex.py").unlink()
+
+    # 5) Earlier session B's touched_paths must NOT mask a later shell edit by session A.
+    (repo / "shared.md").write_text("b1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "session_id": "sess-B",
+                    "cwd": str(repo),
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(repo / "shared.md")},
+                }
+            )
+        ),
+    )
+    assert vh.main(["--repo-root", str(repo), "claude-pretool"]) == 0
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"session_id": "sess-A", "cwd": str(repo)}))
+    )
+    assert vh.main(["--repo-root", str(repo), "claude-session-start"]) == 0
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "session_id": "sess-A",
+                    "cwd": str(repo),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "python3 -c 'pass'"},
+                }
+            )
+        ),
+    )
+    assert vh.main(["--repo-root", str(repo), "claude-pretool"]) == 0
+    (repo / "shared.md").write_text("a2\n", encoding="utf-8")
+    capsys.readouterr()
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO(json.dumps({"session_id": "sess-A", "cwd": str(repo)}))
+    )
+    assert vh.main(["--repo-root", str(repo), "--mode", "enforce", "claude-stop"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "block"
+    (repo / "shared.md").unlink()
+
+    # 6) pytest --junitxml / --junit-xml is mutating; normal pytest is read-only.
+    assert vh._is_readonly_shell_segment(["pytest", "-q"]) is True
+    assert vh._is_readonly_shell_segment(["pytest", "--junitxml=report.xml"]) is False
+    assert vh._is_readonly_shell_segment(["pytest", "--junit-xml", "report.xml"]) is False
+    assert vh._is_readonly_shell_segment(["python3", "-m", "pytest", "--junit-xml=out.xml"]) is False
+
+    # 7) Backtick-quoted proof path with spaces is preserved intact.
+    (repo / "src" / "dikw_core").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "dikw_core" / "app.py").write_text("ok = True\n", encoding="utf-8")
+    vh.write_stamp(repo, stages=["ruff"])
+    h_sp, fp_sp = vh.compute_tree_fingerprint(repo)
+    fp12_sp = fp_sp[:12]
+    spaced_proof = repo / ".verify" / "proof" / fp12_sp / "happy path.log"
+    spaced_proof.parent.mkdir(parents=True, exist_ok=True)
+    spaced_proof.write_text("200 OK\n", encoding="utf-8")
+    (repo / ".verify" / "evidence.md").write_text(
+        f"VERDICT: PASS\nHEAD-SHA: {h_sp}\nTREE-FINGERPRINT: {fp_sp}\n"
+        f"TESTS: 10 passed, 0 failed\nTRIGGERED: secrets-hygiene: PASS\n"
+        f"E2E:\n- `.verify/proof/{fp12_sp}/happy path.log` — verified spaced path\n"
+        f"- `uv run python tools/check.py`\n"
+        f"VERIFIED-BY: check.py,fp:{fp12_sp}\n",
+        encoding="utf-8",
+    )
+    ok_sp, reason_sp = vh.verify_evidence(repo)
+    assert ok_sp is True, reason_sp
+
+    # 8) _write_needs_human failure returns False and logs stop-circuit-breaker-write-failed.
+    (repo / "src" / "dikw_core" / "app.py").unlink()
+    (repo / "src" / "dikw_core").rmdir()
+    (repo / "src").rmdir()
+    ro_parent = tmp_path / "ro_needs_human"
+    ro_parent.mkdir()
+    bad_repo = _init_git_repo(ro_parent)
+    (bad_repo / ".verify" / "NEEDS-HUMAN.md").mkdir(parents=True)  # directory blocks atomic replace
+    saved = vh._write_needs_human(
+        bad_repo,
+        head_sha="0" * 40,
+        fingerprint="f" * 64,
+        reasons=["missing stamp"],
+        effective_delta={"hello.py"},
+    )
+    assert saved is False
+
+    # 9) ci-gate-check compares pyproject.toml content against merge-base, not drifted main tip.
+    mb_parent = tmp_path / "mb_repo"
+    mb_parent.mkdir()
+    mb_repo = _init_git_repo(mb_parent)
+    (mb_repo / "pyproject.toml").write_text(
+        "[project]\nname = 'demo'\ndescription = 'v1'\n\n[tool.pytest.ini_options]\naddopts = '-q'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "pyproject.toml"], cwd=mb_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init pyproject"], cwd=mb_repo, check=True)
+
+    # Branch PR off initial main and change ONLY project.description.
+    subprocess.run(["git", "checkout", "-q", "-b", "pr/meta"], cwd=mb_repo, check=True)
+    (mb_repo / "pyproject.toml").write_text(
+        "[project]\nname = 'demo'\ndescription = 'v2'\n\n[tool.pytest.ini_options]\naddopts = '-q'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "pyproject.toml"], cwd=mb_repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "chore: desc\n\nVerified-by: check.py,fp:111122223333"],
+        cwd=mb_repo,
+        check=True,
+    )
+    pr_head = _git(mb_repo, "rev-parse", "HEAD")
+
+    # Meanwhile main advances and changes [tool.pytest.ini_options].
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=mb_repo, check=True)
+    (mb_repo / "pyproject.toml").write_text(
+        "[project]\nname = 'demo'\ndescription = 'v1'\n\n[tool.pytest.ini_options]\naddopts = '-ra -q'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "pyproject.toml"], cwd=mb_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "main pytest opts"], cwd=mb_repo, check=True)
+    drifted_main = _git(mb_repo, "rev-parse", "HEAD")
+
+    ok_mb, fails_mb, _ = vh.evaluate_ci_gate_check(
+        mb_repo,
+        base_sha=drifted_main,
+        head_sha=pr_head,
+        pr_author="alice",
+        head_ref="pr/meta",
+        has_gate_change_label=False,
+    )
+    assert ok_mb is True, fails_mb

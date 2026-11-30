@@ -1,17 +1,18 @@
 name: Gate integrity
 
 # Visible human-review speed bump for verification-gate changes and commit
-# verification trailers. Runs stdlib-only Python (< 5s) and extracts
-# `tools/verify_hook.py` from the PR base commit so a PR cannot weaken its own
-# checker. Register `Gate integrity (no reward-hacking)` as a Required Status
-# Check on `main`.
+# verification trailers. Runs stdlib-only Python (< 5s) from the trusted base
+# branch via `pull_request_target` (with `contents: read` only, never checking
+# out or executing PR code) so a PR cannot weaken its own workflow or checker.
+# Register `Gate integrity (no reward-hacking)` as a Required Status Check on
+# `main`.
 #
 # Override for legitimate gate/workflow/pytest-config edits: a human maintainer
 # reviews the diff and applies the `gate-change` PR label (which re-triggers
 # this workflow via `labeled`).
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
@@ -25,34 +26,38 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
 
       - name: Check gate integrity and Verified-by trailers (from base branch)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
           HAS_GATE_CHANGE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'gate-change') }}
         run: |
           set -euo pipefail
+          git fetch --no-tags origin "pull/${PR_NUMBER}/head"
           if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             git fetch --no-tags origin "$BASE_SHA"
           fi
           if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
             git fetch --no-tags origin "$HEAD_SHA"
           fi
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
 
-          TMP_HOOK="$(mktemp)"
-          trap 'rm -f "$TMP_HOOK"' EXIT
+          if [ ! -f tools/verify_hook.py ] || ! python3 tools/verify_hook.py ci-gate-check --help >/dev/null 2>&1; then
+            echo "::error::Trusted base commit ${BASE_SHA} is missing a runnable tools/verify_hook.py ci-gate-check; refusing to fall back to PR code." >&2
+            exit 1
+          fi
 
-          HOOK_SCRIPT=""
-          if git show "${BASE_SHA}:tools/verify_hook.py" > "$TMP_HOOK" 2>/dev/null \
-            && python3 "$TMP_HOOK" ci-gate-check --help >/dev/null 2>&1; then
-            HOOK_SCRIPT="$TMP_HOOK"
-          else
-            echo "::notice::Base commit ${BASE_SHA} does not yet provide tools/verify_hook.py ci-gate-check; falling back to PR branch script for bootstrap self-check."
-            HOOK_SCRIPT="tools/verify_hook.py"
+          if git diff --name-only "$BASE_SHA...$HEAD_SHA" -- tools/verify_hook.py .github/workflows/gate-integrity.yml | grep -q .; then
+            echo "::warning::This PR modifies gate-integrity.yml or tools/verify_hook.py; running the immutable base-branch checker (${BASE_SHA})."
           fi
 
           ARGS=(
@@ -60,9 +65,11 @@ jobs:
             --head-sha "$HEAD_SHA"
             --pr-author "$PR_AUTHOR"
             --head-ref "$HEAD_REF"
+            --head-repo "$HEAD_REPO"
+            --base-repo "$BASE_REPO"
           )
           if [ "${HAS_GATE_CHANGE_LABEL}" = "true" ]; then
             ARGS+=(--has-gate-change-label)
           fi
 
-          python3 "$HOOK_SCRIPT" --repo-root "$GITHUB_WORKSPACE" ci-gate-check "${ARGS[@]}"
+          python3 tools/verify_hook.py --repo-root "$GITHUB_WORKSPACE" ci-gate-check "${ARGS[@]}"

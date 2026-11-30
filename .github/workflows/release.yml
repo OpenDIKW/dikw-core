@@ -325,6 +325,8 @@ jobs:
           token: ${{ secrets.RELEASE_PR_PAT || github.token }}
           commit-message: |
             chore(docker): bump DIKW_VERSION to ${{ github.ref_name }}
+
+            Verified-by: none - automated release.yml Dockerfile version sync
           branch: chore/docker-version-${{ github.ref_name }}
           delete-branch: true
           title: "chore(docker): bump DIKW_VERSION to ${{ github.ref_name }}"

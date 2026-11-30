@@ -391,6 +391,7 @@ def test_session_start_silently_forwards_to_verify_hook(repo):
             else body["hookSpecificOutput"]["additionalContext"]
         )
         assert "harness-doctor: OK" in receipt
+        assert f"warning: verify-hook {client}-session-start exited with code 1" in receipt
         recorded = json.loads(marker.read_text("utf-8"))
         assert recorded["argv"] == ["--repo-root", str(repo.resolve()), f"{client}-session-start"]
         assert recorded["stdin"] == payload

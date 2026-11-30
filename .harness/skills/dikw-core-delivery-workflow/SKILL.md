@@ -83,7 +83,7 @@ Triage every finding the same way:
 
 ## 6. Doc sync
 
-If this step changes files, rerun `uv run python tools/check.py` and refresh `.verify/evidence.md` on the final tree before committing.
+If this step changes files, rerun the full `dikw-core-verify` workflow on the final tree (`uv run python tools/check.py`, `triggers`, `.verify/proof/<fp12>/`, `.verify/evidence.md`, and `evidence-check`) before committing so the stamp, domain legs, proof directory, and evidence all bind to the updated tree fingerprint.
 
 Check every Markdown file against the diff: `AGENTS.md`, `.harness/rules/**`, `CONTEXT.md`, `docs/**`, `CHANGELOG.md`, plans, ADRs, `GUIDE_FOR_AGENTS.md`.
 Look for stale CLI spellings, front-matter keys, env vars, and HTTP routes. Fix each one in this PR.

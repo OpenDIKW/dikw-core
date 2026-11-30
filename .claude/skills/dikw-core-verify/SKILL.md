@@ -88,7 +88,7 @@ uv run --offline --no-project python tools/verify_hook.py evidence-check
 ## 5. Report, commit with `Verified-by:`, or escalate cleanly
 
 - Print a compact per-leg table (**leg · status · detail**) where status is `PASS`, `FAIL`, or `SKIPPED` (never report a skip as green).
-- **Ready to commit (`VERDICT: PASS`)**: attach the exact `Verified-by: ...,fp:<fp12>` trailer from `.verify/evidence.md` using multi-`-m` or `--trailer` (in Codex, always use `git -C "<absolute worktree path>" commit`), and mirror `- **Verified-by:** ...` into the PR's `## Delivery receipt`.
+- **Ready to commit (`VERDICT: PASS`)**: attach the exact `Verified-by: ...,fp:<fp12>` trailer from `.verify/evidence.md` using multi-`-m` or `--trailer` (in Codex, always use `git -C "<absolute worktree path>" commit`), and mirror `- **Verified-by:** ...` into the PR's `## Delivery receipt`. `PreToolUse` validates `.verify/evidence.md` against the pre-commit `HEAD-SHA` and `TREE-FINGERPRINT`; once the commit advances `HEAD` with no new unverified working-tree edits, `Stop` treats the committed paths as clean and refreshes the session baseline automatically (only rerun `dikw-core-verify` if you edit files again after committing).
 - **Honest block (`VERDICT: BLOCKED`)**: if blocked by a genuine user decision, missing external infrastructure, or 3 consecutive failed fix rounds on the same check:
   1. Write `.verify/NEEDS-HUMAN.md` containing the current `TREE-FINGERPRINT`, exact failing command/reproduction, observed error, and decision/unblock action needed.
   2. Set `VERDICT: BLOCKED` in `.verify/evidence.md` with matching `HEAD-SHA` and `TREE-FINGERPRINT`.
