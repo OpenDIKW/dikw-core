@@ -64,8 +64,8 @@ Find the highest tier that any file in the diff hits. When in doubt, go one tier
 | tier | the diff touches | review |
 |---|---|---|
 | **S** | only docs outside `src/` (`*.md`, `docs/**`) that are not instruction files; or a version / release / `DIKW_VERSION` bump | independent code review once |
-| **M** | anything else: code, tests, tools, dependencies, CI, and the instruction files (`AGENTS.md`, `harness/**`, `scripts/harness-doctor` and the three client adapters), because they change agent behavior | codex (≤ 3 rounds) + independent code review |
-| **L** | `src/dikw_core/domains/knowledge/**`, `src/dikw_core/api_synth.py`, `src/dikw_core/prompts/**`, `src/dikw_core/domains/info/**`, `RetrievalConfig` in `src/dikw_core/config.py`, `src/dikw_core/storage/**`, `src/dikw_core/providers/base.py`, the persist pipeline (`src/dikw_core/domains/data/persist.py`, `src/dikw_core/domains/wisdom/persist.py`, `src/dikw_core/domains/knowledge/page_index.py`), `src/dikw_core/server/auth.py`; or any other `src/` file that matches the scopes in `harness/manifest.json` for `harness/rules/{knowledge-layer,persist-pipeline,retrieval,storage-concurrency}.md` | tier M + `dikw-core-fresh-review` |
+| **M** | anything else: code, tests, tools, dependencies, CI, and the instruction files (`AGENTS.md`, `.harness/**`, `scripts/harness-doctor` and the three client adapters), because they change agent behavior | codex (≤ 3 rounds) + independent code review |
+| **L** | `src/dikw_core/domains/knowledge/**`, `src/dikw_core/api_synth.py`, `src/dikw_core/prompts/**`, `src/dikw_core/domains/info/**`, `RetrievalConfig` in `src/dikw_core/config.py`, `src/dikw_core/storage/**`, `src/dikw_core/providers/base.py`, the persist pipeline (`src/dikw_core/domains/data/persist.py`, `src/dikw_core/domains/wisdom/persist.py`, `src/dikw_core/domains/knowledge/page_index.py`), `src/dikw_core/server/auth.py`; or any other `src/` file that matches the scopes in `.harness/manifest.json` for `.harness/rules/{knowledge-layer,persist-pipeline,retrieval,storage-concurrency}.md` | tier M + `dikw-core-fresh-review` |
 
 Run the reviews in this order:
 
@@ -79,32 +79,33 @@ Triage every finding the same way:
 - Before you fix a finding, read the cited code. A reviewer can be wrong.
 - Fix every actionable finding, blocking or not.
 - Reject a nitpick or a false positive with a one-line reason.
-- If a finding names one CLI string, symbol, route, or env var, grep the whole repo for it before you call it fixed. Include `AGENTS.md`, `docs/**`, `CHANGELOG.md`, `harness/**`, `scripts/harness-doctor` and the three client adapters.
+- If a finding names one CLI string, symbol, route, or env var, grep the whole repo for it before you call it fixed. Include `AGENTS.md`, `docs/**`, `CHANGELOG.md`, `.harness/**`, `scripts/harness-doctor` and the three client adapters.
 
 ## 5. Re-verify after review fixes
 
-- If a review fix changed any file, run `uv run python tools/check.py` again. Documentation and harness changes also invalidate the stamp.
+- If a review fix changed any file, run `uv run python tools/check.py` again, refresh `.verify/proof/<fp12>/` and `.verify/evidence.md`, and pass `uv run --offline --no-project python tools/verify_hook.py evidence-check`. Documentation and harness changes also invalidate the stamp and fingerprint.
 - Record the review results (rounds, verdicts, rejected findings) in the artifact.
 
 ## 6. Doc sync
 
-If this step changes files, rerun `uv run python tools/check.py` on the final tree before committing.
+If this step changes files, rerun `uv run python tools/check.py` and refresh `.verify/evidence.md` on the final tree before committing.
 
-Check every Markdown file against the diff: `AGENTS.md`, `harness/rules/**`, `CONTEXT.md`, `docs/**`, `CHANGELOG.md`, plans, ADRs, `GUIDE_FOR_AGENTS.md`.
+Check every Markdown file against the diff: `AGENTS.md`, `.harness/rules/**`, `CONTEXT.md`, `docs/**`, `CHANGELOG.md`, plans, ADRs, `GUIDE_FOR_AGENTS.md`.
 Look for stale CLI spellings, front-matter keys, env vars, and HTTP routes. Fix each one in this PR.
 
 ## 7. Commit, push, open the PR
 
-- Commit, push, and run `gh pr create`. Do not ask first.
+- Commit with the matching `Verified-by: ...,fp:<fp12>` trailer from `.verify/evidence.md` (use multi-`-m` or `--trailer`), push, and run `gh pr create`. Do not ask first.
 - **K-layer, Retrieval, and storage PRs** need an `evals/BASELINES.md` entry with the real-data outcome, or the `no-baseline-needed` label. Without it `eval-gate` blocks. Handle it here, not at merge time.
+- **Gate-machinery PRs** (touching locked gate paths, `[tool.pytest.ini_options]`, or test skips): never attach the `gate-change` label yourself (`PreToolUse` and Codex policy forbid it). Open the PR, explain the `GATE-CHANGE:` rationale in the receipt, and stop on the block signal so the human maintainer can review and apply `gate-change`.
 - Set the artifact's `PR:` field as soon as the PR exists.
-- Render the artifact's Evidence into the PR body under `## Delivery receipt`.
+- Render the artifact's Evidence (including `- **Verified-by:** <trailer>`) into the PR body under `## Delivery receipt`.
 - The PR body is public. Scan the receipt for secrets, absolute paths, and endpoints before you post it.
 
 ## 8. CI green → squash → sync
 
 - Watch `gh pr checks` and the review comments (CodeRabbit, humans). Fix every actionable finding with the step-4 triage rules.
-- Required checks on `main`: `ci / lint-type-test (3.12)`, `ci / lint-type-test (3.13)`, `ci / Postgres contract tests`, `ci / Server e2e (serve-and-run)`, `codecov/patch`. Codex, CodeRabbit, and `eval-gate` are not required. Still treat their findings with the triage rules.
+- Required checks on `main`: `ci / lint-type-test (3.12)`, `ci / lint-type-test (3.13)`, `ci / Postgres contract tests`, `ci / Server e2e (serve-and-run)`, `codecov/patch`, `Gate integrity (no reward-hacking)`. Codex, CodeRabbit, and `eval-gate` are not required. Still treat their findings with the triage rules.
 - Continue until every check is green and `mergeStateStatus` is `CLEAN`.
 - Squash-merge. Fast-forward local `main`. Delete the feature branch.
 - End with the decisions, changes and findings required by AGENTS.md.
@@ -149,6 +150,7 @@ Template:
 | 8 | CI green→squash | …      | run links; mergeStateStatus                |
 
 ## Evidence
+- **Verified-by:** <trailer from .verify/evidence.md, e.g. check.py+triggers+e2e,fp:a1b2c3d4e5f6>
 ### step 3 — verify
 <paste the dikw-core-verify per-leg PASS/FAIL/SKIPPED table verbatim>
 ### step 4 — review
@@ -180,6 +182,7 @@ STOP and ask the user only when one of these occurs. For everything else, contin
 5. **WARNING:** a force-push would be necessary. Force-push is forbidden. Describe the situation and let the user do it.
 6. The request is ambiguous on a decision that the code and docs cannot answer (step 1).
 7. The next action is destructive and this loop does not already approve it: deleting data or files you did not create, or changing anything outside this repository.
+8. The PR modifies locked verification/gate machinery and requires the `gate-change` PR label. Agents are forbidden from calling `gh` to apply `gate-change`; stop and ask the human maintainer to review the diff and add the label on GitHub.
 
 Nitpicks, style preferences, and non-actionable suggestions are **not** block signals. Note them and continue.
 

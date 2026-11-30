@@ -25,3 +25,37 @@ prefix_rule(
     match = ["git push origin HEAD --force", "git push origin main -f"],
     not_match = ["git push origin HEAD", "git push origin main"],
 )
+
+# Native policy covers literal prefixes. PreToolUse and AGENTS.md block every spelling.
+gate_label_reason = "The gate-change PR label requires human maintainer approval on GitHub."
+
+prefix_rule(
+    pattern = ["gh", "pr", ["edit", "create"], ["--add-label", "--label"], "gate-change"],
+    decision = "forbidden",
+    justification = gate_label_reason,
+    match = [
+        "gh pr edit --add-label gate-change",
+        "gh pr edit --label gate-change",
+        "gh pr create --label gate-change",
+        "gh pr create --add-label gate-change",
+    ],
+    not_match = [
+        "gh pr edit --add-label bug",
+        "gh pr create --title feat",
+        "gh pr view",
+    ],
+)
+
+prefix_rule(
+    pattern = ["gh", "pr", ["edit", "create"], ["--add-label=gate-change", "--label=gate-change"]],
+    decision = "forbidden",
+    justification = gate_label_reason,
+    match = [
+        "gh pr edit --add-label=gate-change",
+        "gh pr create --label=gate-change",
+    ],
+    not_match = [
+        "gh pr edit --add-label=bug",
+        "gh pr create --label=enhancement",
+    ],
+)

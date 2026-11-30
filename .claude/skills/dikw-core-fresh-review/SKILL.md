@@ -1,6 +1,6 @@
 ---
 name: dikw-core-fresh-review
-description: "The pre-merge design review for tier-L changes — spawn a clean subagent that did NOT write the code, hand it ONLY the diff + dikw-core's design-invariant rubric + the relevant docs/design.md and harness/rules sections, and have it judge correctness, scope discipline, and invariant adherence (the checks ruff/mypy/pytest and independent code review's bug-hunt cannot make), plus sample-read synth-produced pages for K-layer changes. Emits a pass/blocking verdict with a triaged true-positive/false-positive table. Use at delivery-loop step 4 for tier-L diffs, after the codex rounds are quiet, before the PR merges."
+description: "The pre-merge design review for tier-L changes — spawn a clean subagent that did NOT write the code, hand it ONLY the diff + dikw-core's design-invariant rubric + the relevant docs/design.md and .harness/rules sections, and have it judge correctness, scope discipline, and invariant adherence (the checks ruff/mypy/pytest and independent code review's bug-hunt cannot make), plus sample-read synth-produced pages for K-layer changes. Emits a pass/blocking verdict with a triaged true-positive/false-positive table. Use at delivery-loop step 4 for tier-L diffs, after the codex rounds are quiet, before the PR merges."
 ---
 
 <what-this-is>
@@ -42,7 +42,7 @@ The reviewer sees only this packet:
 - The committed patch (`git diff main...HEAD` or the PR), the staged patch (`git diff --cached`), the unstaged patch (`git diff`), and the contents of relevant new files listed by `git ls-files --others --exclude-standard`.
 - `docs/verification-rubric.md` — the yes / no / N-A invariant checklist, **read from the base branch (`git show main:docs/verification-rubric.md`)** so a PR can never weaken the rubric that judges it.
 - The `docs/design.md` sections for what the diff touches (K-layer authoring, retrieval fusion, persist pipeline, …) — **read approved excerpts from `main` (`git show main:docs/design.md`)** so proposed design edits in the diff are judged as proposed changes rather than already-approved authority.
-- The `harness/rules/*.md` files for the touched areas — **read existing rule files from `main` (`git show main:harness/rules/<file>`)** for the same anti-tamper reason; if the diff introduces a brand-new rule file absent on `main`, include it separately labeled as a proposed rule rather than replacing base-branch invariants.
+- The `.harness/rules/*.md` files for the touched areas — **read existing rule files from the base branch (`git show <base>:.harness/rules/<file>`, falling back to `git show <base>:harness/rules/<file>` only before the `.harness/` migration has merged)** for the same anti-tamper reason; if the diff introduces a brand-new rule file absent on `<base>`, include it separately labeled as a proposed rule rather than replacing base-branch invariants.
 
 ## 2. Spawn the clean reviewer(s)
 

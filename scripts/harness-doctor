@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check and generate this worktree's coding-agent adapters (Python 3.12+, stdlib)."""
 
+import contextlib
 import json
 import os
 import re
@@ -81,7 +82,7 @@ def matches(path, pattern):
 def hook_files(spec):
     entry = spec["sessionStart"]
     if entry["name"] != "harness-doctor" or entry["command"] != COMMAND:
-        raise ValueError("invalid sessionStart declaration in harness/manifest.json")
+        raise ValueError("invalid sessionStart declaration in .harness/manifest.json")
     files = {}
     for client, path in zip(
         CLIENTS, (".claude/settings.json", ".codex/hooks.json", ".agents/hooks.json"), strict=True
@@ -92,39 +93,87 @@ def hook_files(spec):
             "command": f'git -c "alias.dikw-doctor=!{COMMAND} session-start {client}" dikw-doctor',
         }
         extra = spec.get("commitHook", {}).get(client)
+        stop_extra = spec.get("stopHook", {}).get(client)
         if client == "claude":
             hook["statusMessage"] = "Checking repository harness"
         if client == "antigravity":
             config = {entry["name"]: {"SessionStart": [hook]}}
             if extra:
                 config["verify-before-commit"] = {"PreToolUse": extra}
+            if stop_extra:
+                config["verify-before-stop"] = {"Stop": stop_extra}
         else:
             events = {"SessionStart": [{"matcher": "startup|fork", "hooks": [hook]}]}
             if extra:
                 events["PreToolUse"] = extra
+            if stop_extra:
+                events["Stop"] = stop_extra
             config = {"hooks": events}
         files[path] = json_file(config)
     return files
 
 
+def validate_verify_checks(root):
+    path = safe_path(root, ".harness/verify/checks.json")
+    if not path.is_file():
+        raise ValueError("missing .harness/verify/checks.json")
+    try:
+        data = json.loads(path.read_text("utf-8"))
+    except (ValueError, UnicodeError) as error:
+        raise ValueError("invalid .harness/verify/checks.json: invalid JSON") from error
+    if not isinstance(data, dict):
+        raise ValueError("invalid .harness/verify/checks.json: top-level must be an object")
+    checks = data.get("checks")
+    if not isinstance(checks, list) or not checks:
+        raise ValueError("invalid .harness/verify/checks.json: checks must be a non-empty list")
+    seen = set()
+    for index, entry in enumerate(checks):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"invalid .harness/verify/checks.json: checks[{index}] must be an object"
+            )
+        check_id = entry.get("id")
+        if not isinstance(check_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", check_id):
+            raise ValueError(f"invalid .harness/verify/checks.json: invalid id at checks[{index}]")
+        if check_id in seen:
+            raise ValueError(f"invalid .harness/verify/checks.json: duplicate id {check_id!r}")
+        seen.add(check_id)
+        when = entry.get("when")
+        if not isinstance(when, list) or not when:
+            raise ValueError(f"invalid .harness/verify/checks.json: missing when for {check_id!r}")
+        for pattern in when:
+            if not isinstance(pattern, str):
+                raise ValueError(
+                    f"invalid .harness/verify/checks.json: non-string pattern in {check_id!r}"
+                )
+            list(expand(pattern))
+        for field in ("check", "why"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"invalid .harness/verify/checks.json: missing {field} for {check_id!r}"
+                )
+
+
 def expected(root, spec):
+    validate_verify_checks(root)
     result = hook_files(spec)
     for folder in ("rules", "agents", "skills"):
         catalog = spec[folder]
         if not catalog or any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) for name in catalog):
             raise ValueError(f"invalid {folder} catalog")
-        base = safe_path(root, "harness/" + folder)
+        base = safe_path(root, ".harness/" + folder)
         actual = {p.name for p in base.iterdir()}
         registered = {name if folder == "skills" else name + ".md" for name in catalog}
         if folder == "agents":
             registered.update(name + ".json" for name in catalog)
         if actual != registered:
             raise ValueError(
-                f"harness/{folder} differs from manifest: {sorted(actual ^ registered)}"
+                f".harness/{folder} differs from manifest: {sorted(actual ^ registered)}"
             )
 
     for name, description in spec["skills"].items():
-        prefix = f"harness/skills/{name}/"
+        prefix = f".harness/skills/{name}/"
         body = safe_path(root, prefix + "SKILL.md").read_text("utf-8")
         if not description or not body.strip():
             raise ValueError(f"empty skill: {name}")
@@ -140,7 +189,7 @@ def expected(root, spec):
     for name, patterns in spec["rules"].items():
         if not isinstance(patterns, list) or not patterns:
             raise ValueError(f"missing rule scope: {name}")
-        body = safe_path(root, f"harness/rules/{name}.md").read_text("utf-8")
+        body = safe_path(root, f".harness/rules/{name}.md").read_text("utf-8")
         if not body.strip():
             raise ValueError(f"empty rule: {name}")
         # Antigravity compares selectors against absolute file paths.
@@ -157,8 +206,8 @@ def expected(root, spec):
         )
         result[f".codex/rules/areas/{name}.md"] = body
     for name in spec["agents"]:
-        meta = json.loads(safe_path(root, f"harness/agents/{name}.json").read_text("utf-8"))
-        body = safe_path(root, f"harness/agents/{name}.md").read_text("utf-8")
+        meta = json.loads(safe_path(root, f".harness/agents/{name}.json").read_text("utf-8"))
+        body = safe_path(root, f".harness/agents/{name}.md").read_text("utf-8")
         if (
             not body.strip()
             or not isinstance(meta.get("description"), str)
@@ -180,13 +229,13 @@ def expected(root, spec):
         result[f".codex/agents/{name}.toml"] = (
             f"name = {quote(name)}\ndescription = {quote(meta['description'])}\ndeveloper_instructions = {quote(body)}\n"
         )
-    for source in walk(root, "harness/policies"):
-        name = source.removeprefix("harness/policies/")
+    for source in walk(root, ".harness/policies"):
+        name = source.removeprefix(".harness/policies/")
         if not re.fullmatch(r"[a-z0-9-]+\.rules", name):
             raise ValueError(f"invalid policy filename: {source}")
         result[f".codex/rules/{name}"] = (root / source).read_text("utf-8")
     if not result.get(".codex/rules/default.rules", "").strip():
-        raise ValueError("missing or empty harness/policies/default.rules")
+        raise ValueError("missing or empty .harness/policies/default.rules")
     return {
         p: data.encode("utf-8") if isinstance(data, str) else data for p, data in result.items()
     }
@@ -234,7 +283,7 @@ def windows_exec_index(root):
             "--stage",
             "-z",
             "--",
-            "harness/skills",
+            ".harness/skills",
             ".claude/skills",
             ".agents/skills",
         ],
@@ -349,7 +398,7 @@ def inspect(root, spec, sync=False):
                 problems.append(str(error))
                 continue
         _, skill, relative = name.partition("/skills/")
-        mode = skill_mode(root, "harness/skills/" + relative, index) if skill else None
+        mode = skill_mode(root, ".harness/skills/" + relative, index) if skill else None
         mode_changed = mode is not None and bool((mode ^ skill_mode(root, name, index)) & 0o100)
         actual_bytes = comparable(name, existing) if existing is not None else None
         expected_bytes = comparable(name, wanted)
@@ -373,10 +422,33 @@ def receipt(problems):
     return (
         "harness-doctor: FAIL\n"
         + "\n".join(problems)
-        + f"\nReconcile sources in harness/, then run {COMMAND} sync and check."
+        + f"\nReconcile sources in .harness/, then run {COMMAND} sync and check."
         if problems
         else "harness-doctor: OK"
     )
+
+
+def forward_session_start(root, client, raw_stdin):
+    verify_hook = root / "tools" / "verify_hook.py"
+    if not verify_hook.is_file():
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            [
+                sys.executable,
+                str(verify_hook),
+                "--repo-root",
+                str(root),
+                f"{client}-session-start",
+            ],
+            input=raw_stdin,
+            text=True,
+            encoding="utf-8",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
 
 
 def main(args):
@@ -393,13 +465,17 @@ def main(args):
             file=sys.stderr,
         )
         return 2
+    raw_stdin = ""
+    if client and not sys.stdin.isatty():
+        raw_stdin = sys.stdin.read()
+    root = None
     try:
         root = Path(
             subprocess.check_output(
                 ["git", "rev-parse", "--show-toplevel"], text=True, encoding="utf-8"
             ).strip()
         ).resolve()
-        spec = json.loads(safe_path(root, "harness/manifest.json").read_text("utf-8"))
+        spec = json.loads(safe_path(root, ".harness/manifest.json").read_text("utf-8"))
         if action == "rules":
             paths = [
                 Path(p.replace("\\", "/")).resolve().relative_to(root).as_posix() for p in args[1:]
@@ -418,6 +494,8 @@ def main(args):
         problems = [str(error)]
     message = receipt(problems)
     if client:
+        if root is not None:
+            forward_session_start(root, client, raw_stdin)
         if client == "claude":
             message += "\nIf this worktree's AGENTS.md is missing from your project instructions, read it before working."
         response = (
