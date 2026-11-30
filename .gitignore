@@ -41,3 +41,5 @@ evals/tools/_*_smoke.py
 # eval-snapshot cache (per-dataset ingested wikis; built on first eval run,
 # reused across re-runs). Each snapshot is ~30-150 MB SQLite + corpus copy.
 evals/.cache/
+# local verification runtime state (stamps, sessions, proofs, evidence, logs)
+/.verify/

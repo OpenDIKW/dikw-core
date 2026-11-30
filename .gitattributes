@@ -5,5 +5,5 @@
 /.claude/skills/** text=auto eol=lf
 /.claude/settings.json text eol=lf
 /.codex/** text=auto eol=lf
-/harness/** text=auto eol=lf
+/.harness/** text=auto eol=lf
 /scripts/harness-doctor text eol=lf

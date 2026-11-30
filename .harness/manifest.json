@@ -1,9 +1,9 @@
 {
   "skills": {
     "dikw-core-delivery-workflow": "The dikw-core delivery loop — drive a non-trivial change from request to squash-merged PR through resume → clarify → plan/TDD → in-loop verify → review tiered by risk (codex, independent code review, fresh-review) → doc-sync → PR with delivery receipt → CI green → squash. Stops only on its block signals. Use for any non-trivial dikw-core change (feature, bugfix, refactor), so the sequence is run, not remembered.",
-    "dikw-core-fresh-review": "The pre-merge design review for tier-L changes — spawn a clean subagent that did NOT write the code, hand it ONLY the diff + dikw-core's design-invariant rubric + the relevant docs/design.md and harness/rules sections, and have it judge correctness, scope discipline, and invariant adherence (the checks ruff/mypy/pytest and independent code review's bug-hunt cannot make), plus sample-read synth-produced pages for K-layer changes. Emits a pass/blocking verdict with a triaged true-positive/false-positive table. Use at delivery-loop step 4 for tier-L diffs, after the codex rounds are quiet, before the PR merges.",
+    "dikw-core-fresh-review": "The pre-merge design review for tier-L changes — spawn a clean subagent that did NOT write the code, hand it ONLY the diff + dikw-core's design-invariant rubric + the relevant docs/design.md and .harness/rules sections, and have it judge correctness, scope discipline, and invariant adherence (the checks ruff/mypy/pytest and independent code review's bug-hunt cannot make), plus sample-read synth-produced pages for K-layer changes. Emits a pass/blocking verdict with a triaged true-positive/false-positive table. Use at delivery-loop step 4 for tier-L diffs, after the codex rounds are quiet, before the PR merges.",
     "dikw-core-verify-synth": "The K-layer leg of step-3 in-loop verify — runs dikw-core's shipped synth self-check verbs (synth --verify [--judge], lint, eval --eval synth [--against]) against the real elon-musk corpus and folds them into one per-leg pass/fail table, applying the probabilistic grounding judgment the CLI deliberately leaves report-only. Use when a change touches the K layer (domains/knowledge/, api_synth.py, the LLM authoring prompts) or whenever iterating synth output quality.",
-    "dikw-core-verify": "The delivery-loop step-3 in-loop verify router — classify what the diff touches, run the shared deterministic floor (tools/check.py) plus only the change-specific legs that path needs (storage→Postgres contract, info→retrieval ablation, knowledge→dikw-core-verify-synth, providers→contract+check, cli/server/client→e2e+import-direction+CLI-grep, docs→ref-resolve), emit a per-leg pass/fail table, and self-heal red legs by fixing and re-running. Use at delivery-loop step 3 after implementing a non-trivial change, before the review step.",
+    "dikw-core-verify": "The 5-step closed-loop verification workflow (Done means proven) — run tools/check.py, evaluate .harness/verify/checks.json via verify_hook.py triggers, run domain legs and real-system happy+edge QA with raw proof saved under .verify/proof/<fp12>/, write fingerprint-bound .verify/evidence.md, and validate with verify_hook.py evidence-check before stopping or committing. Use for every non-trivial edit, doc change, or harness change.",
     "grill-with-docs": "Grilling session that challenges your plan against the existing domain model, sharpens terminology, and updates documentation (CONTEXT.md, ADRs) inline as decisions crystallise. Use when user wants to stress-test a plan against their project's language and documented decisions."
   },
   "rules": {
@@ -81,7 +81,10 @@
       "tools/**",
       "tests/test_e2e_verify_*.py",
       ".github/workflows/**",
-      ".pre-commit-config.yaml"
+      ".pre-commit-config.yaml",
+      ".harness/**",
+      "scripts/harness-doctor",
+      "AGENTS.md"
     ]
   },
   "agents": [
@@ -94,7 +97,7 @@
   "commitHook": {
     "claude": [
       {
-        "matcher": "Bash",
+        "matcher": "^(Bash|Edit|MultiEdit|Write|NotebookEdit)$",
         "hooks": [
           {
             "type": "command",
@@ -106,7 +109,7 @@
     ],
     "codex": [
       {
-        "matcher": "^(Bash|exec_command|shell_command)$",
+        "matcher": "^(Bash|exec_command|shell_command|apply_patch|Edit|Write)$",
         "hooks": [
           {
             "type": "command",
@@ -124,6 +127,44 @@
             "command": "git -c \"alias.dikw-verify=!uv run --offline --no-project python tools/verify_hook.py antigravity-pretool\" dikw-verify"
           }
         ]
+      },
+      {
+        "matcher": "^(write_file|edit_file)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-verify=!uv run --offline --no-project python tools/verify_hook.py antigravity-pretool\" dikw-verify"
+          }
+        ]
+      }
+    ]
+  },
+  "stopHook": {
+    "claude": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-stop=!uv run --offline --no-project python tools/verify_hook.py claude-stop || true\" dikw-stop",
+            "statusMessage": "Checking verification evidence before stopping"
+          }
+        ]
+      }
+    ],
+    "codex": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-stop=!uv run --offline --no-project python tools/verify_hook.py codex-stop || true\" dikw-stop"
+          }
+        ]
+      }
+    ],
+    "antigravity": [
+      {
+        "type": "command",
+        "command": "git -c \"alias.dikw-stop=!uv run --offline --no-project python tools/verify_hook.py antigravity-stop || true\" dikw-stop"
       }
     ]
   }

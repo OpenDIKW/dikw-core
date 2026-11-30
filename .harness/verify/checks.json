@@ -1,0 +1,98 @@
+{
+  "checks": [
+    {
+      "id": "secrets-hygiene",
+      "when": [
+        "**"
+      ],
+      "check": "Verify the diff contains no hardcoded API keys, tokens, real .env values, or private endpoints, and that no unmasked credentials leak into logs, docs, or .verify/ evidence.",
+      "why": "Prevents accidentally committing real secrets or internal endpoints during testing or debugging."
+    },
+    {
+      "id": "test-integrity",
+      "when": [
+        "tests/**",
+        "pyproject.toml"
+      ],
+      "check": "Verify no unauthorized skip, xfail, importorskip, skipif(True), conftest collection filter, or [tool.pytest.ini_options] weakening was added, and no contract assertions were dropped.",
+      "why": "Prevents false-green test runs caused by silencing failing tests or narrowing pytest discovery."
+    },
+    {
+      "id": "storage-postgres-compat",
+      "when": [
+        "src/dikw_core/storage/**"
+      ],
+      "check": "Start pgvector/pgvector:0.8.2-pg18 with DIKW_TEST_POSTGRES_DSN set, pass tests/test_storage_contract.py, tests/test_storage_differential.py, and tests/server/test_task_store_contract.py, and verify existing SQLite databases migrate and read without missing-column errors.",
+      "why": "SQLite-only tests miss Postgres SQL/transaction regressions and historical schema upgrade breaks."
+    },
+    {
+      "id": "persist-cancel-trash",
+      "when": [
+        "src/dikw_core/domains/data/**",
+        "src/dikw_core/domains/trash.py",
+        "src/dikw_core/api_{ingest,synth,lint,wisdom,delete}.py",
+        "src/dikw_core/domains/knowledge/{page_index,synthesize,lint_fix}.py",
+        "src/dikw_core/domains/wisdom/persist.py"
+      ],
+      "check": "Verify hard exceptions and asyncio.CancelledError trigger deactivate_document so no half-written active=True rows remain, and that delete always calls delete_document before move_to_trash.",
+      "why": "Interrupted non-transactional multi-step persistence previously exposed dirty pages to retrieval or left orphaned index rows."
+    },
+    {
+      "id": "knowledge-contract-eval",
+      "when": [
+        "src/dikw_core/domains/knowledge/**",
+        "src/dikw_core/domains/wisdom/**",
+        "src/dikw_core/prompts/**",
+        "src/dikw_core/api_synth.py"
+      ],
+      "check": "Verify reserved frontmatter keys are never overwritten, closed category taxonomy creates no invented folders, and link/provenance edges use full atomic replacement; for behavior changes run dikw-core-verify-synth and update evals/BASELINES.md.",
+      "why": "Prevents ghost edge accumulation, taxonomy folder drift, and unmeasured prompt regressions."
+    },
+    {
+      "id": "retrieval-scoping-eval",
+      "when": [
+        "src/dikw_core/domains/info/**",
+        "src/dikw_core/api_retrieve.py",
+        "src/dikw_core/providers/rerank.py",
+        "src/dikw_core/eval/**"
+      ],
+      "check": "Verify read/scoping paths make no generative LLM calls, hybrid degrades only on transient errors while single-leg ablations and permanent errors raise; for retrieval behavior changes run packaged-dataset ablations against evals/BASELINES.md.",
+      "why": "Prevents probabilistic generation leaking into read paths or rerank/RRF edits silently degrading recall."
+    },
+    {
+      "id": "http-cli-boundary",
+      "when": [
+        "src/dikw_core/cli.py",
+        "src/dikw_core/server/**",
+        "src/dikw_core/client/**"
+      ],
+      "check": "Run tests/test_layering_contract.py, tests/server/test_route_write_lock_wiring.py, and pytest -m slow, then exercise real dikw serve + dikw client (or tools/e2e_verify.py --mode local) for happy path plus auth and invalid-input error codes.",
+      "why": "Mocks and CliRunner do not cover real subprocess lifecycle, write-lock contention, or full verb wiring."
+    },
+    {
+      "id": "deps-wheel-smoke",
+      "when": [
+        "pyproject.toml",
+        "uv.lock",
+        "examples/docker/**"
+      ],
+      "check": "Run uv build, install the built wheel into a fresh temporary venv, verify dikw --help and dikw version succeed, and confirm examples/docker/Dockerfile DIKW_VERSION alignment.",
+      "why": "Editable .venv installs hide missing static assets or duplicate zip entries in built wheels."
+    },
+    {
+      "id": "docs-harness-refs",
+      "when": [
+        "AGENTS.md",
+        "README.md",
+        "docs/**",
+        ".harness/**",
+        "scripts/harness-doctor",
+        ".agents/**",
+        ".claude/**",
+        ".codex/**"
+      ],
+      "check": "Run uv run python tools/check_doc_refs.py and uv run --offline --no-project python scripts/harness-doctor check; when renaming or removing symbols, grep the whole repo for old spellings.",
+      "why": "Prevents stale CLI commands or DIKW_* env vars in docs and keeps the three client adapters in sync."
+    }
+  ]
+}

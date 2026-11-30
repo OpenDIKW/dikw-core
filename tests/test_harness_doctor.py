@@ -42,7 +42,7 @@ def repo(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     (root / "scripts").mkdir()
     shutil.copy(ROOT / "scripts/harness-doctor", root / "scripts")
-    shutil.copytree(ROOT / "harness", root / "harness")
+    shutil.copytree(ROOT / ".harness", root / ".harness")
     shutil.copy(ROOT / "AGENTS.md", root)
     assert run(root, "sync").returncode == 0
     return root
@@ -161,7 +161,7 @@ def test_sync_protects_unregistered_and_malformed_hooks(repo, name):
 
 def test_skill_executable_mode(repo):
     suffix = "skills/grill-with-docs/check.sh"
-    source = repo / "harness" / suffix
+    source = repo / ".harness" / suffix
     copies = [repo / adapter / suffix for adapter in (".claude", ".agents")]
     source.write_bytes(b"#!/bin/sh\nexit 0\n")
     if os.name == "nt":
@@ -202,12 +202,12 @@ def test_generated_files_preserve_mode_and_respect_umask(repo):
 
 
 def test_shared_routing_cases(repo):
-    fixture = json.loads((repo / "harness/tests/routing.json").read_text("utf-8"))
-    path = repo / "harness/manifest.json"
+    fixture = json.loads((repo / ".harness/tests/routing.json").read_text("utf-8"))
+    path = repo / ".harness/manifest.json"
     manifest = json.loads(path.read_text("utf-8"))
     for name, globs in fixture["patterns"].items():
         manifest["rules"][name] = ["fixture/" + glob for glob in globs]
-        (repo / f"harness/rules/{name}.md").write_text(name + "\n", "utf-8")
+        (repo / f".harness/rules/{name}.md").write_text(name + "\n", "utf-8")
     path.write_text(json.dumps(manifest), "utf-8")
     assert run(repo, "sync").returncode == 0
     selector = (repo / ".agents/rules/config.md").read_text("utf-8").splitlines()[2]
@@ -222,3 +222,176 @@ def test_shared_routing_cases(repo):
         result = run(repo, "rules", *paths, cwd=deeper)
         assert result.returncode == 0
         assert result.stdout.splitlines() == [f".codex/rules/areas/{s}.md" for s in case["want"]]
+
+
+def test_stop_hooks_pretool_matchers_and_default_rules(repo):
+    claude = json.loads((repo / ".claude/settings.json").read_text("utf-8"))
+    codex = json.loads((repo / ".codex/hooks.json").read_text("utf-8"))
+    antigravity = json.loads((repo / ".agents/hooks.json").read_text("utf-8"))
+
+    # All three clients emit Stop hooks with process-level `|| true` fallback.
+    claude_stop = claude["hooks"]["Stop"][0]["hooks"][0]["command"]
+    codex_stop = codex["hooks"]["Stop"][0]["hooks"][0]["command"]
+    ag_stop = antigravity["verify-before-stop"]["Stop"][0]["command"]
+    assert "claude-stop || true" in claude_stop
+    assert "codex-stop || true" in codex_stop
+    assert "antigravity-stop || true" in ag_stop
+
+    # Antigravity PreToolUse preserves group 1 byte-for-byte and adds group 2 for file writes.
+    ag_pre = antigravity["verify-before-commit"]["PreToolUse"]
+    assert len(ag_pre) == 2
+    assert ag_pre[0] == {
+        "matcher": "run_command",
+        "hooks": [
+            {
+                "type": "command",
+                "command": (
+                    'git -c "alias.dikw-verify=!uv run --offline --no-project '
+                    'python tools/verify_hook.py antigravity-pretool" dikw-verify'
+                ),
+            }
+        ],
+    }
+    assert ag_pre[1]["matcher"] == "^(write_file|edit_file)$"
+    assert claude["hooks"]["PreToolUse"][0]["matcher"] == "^(Bash|Edit|MultiEdit|Write|NotebookEdit)$"
+    assert (
+        codex["hooks"]["PreToolUse"][0]["matcher"]
+        == "^(Bash|exec_command|shell_command|apply_patch|Edit|Write)$"
+    )
+
+    # Codex default.rules includes the gate-change label prohibition.
+    rules_text = (repo / ".codex/rules/default.rules").read_text("utf-8")
+    assert "gate-change" in rules_text
+    assert "--add-label" in rules_text
+
+
+def test_sync_upgrades_legacy_hooks_without_stop(repo):
+    claude_path = repo / ".claude/settings.json"
+    codex_path = repo / ".codex/hooks.json"
+    ag_path = repo / ".agents/hooks.json"
+
+    claude = json.loads(claude_path.read_text("utf-8"))
+    claude["hooks"].pop("Stop")
+    claude["hooks"]["PreToolUse"][0]["matcher"] = "Bash"
+    claude_path.write_text(json.dumps(claude, indent=2) + "\n", encoding="utf-8")
+
+    codex = json.loads(codex_path.read_text("utf-8"))
+    codex["hooks"].pop("Stop")
+    codex["hooks"]["PreToolUse"][0]["matcher"] = "^(Bash|exec_command|shell_command)$"
+    codex_path.write_text(json.dumps(codex, indent=2) + "\n", encoding="utf-8")
+
+    ag = json.loads(ag_path.read_text("utf-8"))
+    ag.pop("verify-before-stop")
+    ag["verify-before-commit"]["PreToolUse"] = [ag["verify-before-commit"]["PreToolUse"][0]]
+    ag_path.write_text(json.dumps(ag, indent=2) + "\n", encoding="utf-8")
+
+    assert run(repo, "sync").returncode == 0
+    assert run(repo, "check").returncode == 0
+    assert "Stop" in json.loads(claude_path.read_text("utf-8"))["hooks"]
+    assert "Stop" in json.loads(codex_path.read_text("utf-8"))["hooks"]
+    upgraded_ag = json.loads(ag_path.read_text("utf-8"))
+    assert "verify-before-stop" in upgraded_ag
+    assert len(upgraded_ag["verify-before-commit"]["PreToolUse"]) == 2
+
+
+@pytest.mark.parametrize("name", [".codex/hooks.json", ".agents/hooks.json"])
+def test_sync_rejects_unregistered_stop_command(repo, name):
+    path = repo / name
+    config = json.loads(path.read_text("utf-8"))
+    if name.startswith(".agents/"):
+        config["verify-before-stop"]["Stop"][0]["command"] = "echo custom-stop"
+    else:
+        config["hooks"]["Stop"][0]["hooks"][0]["command"] = "echo custom-stop"
+    raw = json.dumps(config, indent=2).encode("utf-8")
+    path.write_bytes(raw)
+    result = run(repo, "sync")
+    assert result.returncode == 1 and name in result.stdout
+    assert path.read_bytes() == raw
+
+
+def test_checks_json_validation(repo):
+    checks_path = repo / ".harness/verify/checks.json"
+    original = checks_path.read_bytes()
+
+    # Invalid glob syntax rejected
+    bad_glob = {
+        "checks": [
+            {
+                "id": "bad-glob",
+                "when": ["src/[a-z].py"],
+                "check": "run check",
+                "why": "reason",
+            }
+        ]
+    }
+    checks_path.write_text(json.dumps(bad_glob), encoding="utf-8")
+    res = run(repo, "check")
+    assert res.returncode == 1
+    assert "unsupported rule pattern" in res.stdout
+
+    # Duplicate id rejected
+    dup_id = {
+        "checks": [
+            {"id": "dup", "when": ["**"], "check": "a", "why": "b"},
+            {"id": "dup", "when": ["**"], "check": "c", "why": "d"},
+        ]
+    }
+    checks_path.write_text(json.dumps(dup_id), encoding="utf-8")
+    res = run(repo, "check")
+    assert res.returncode == 1
+    assert "duplicate id" in res.stdout
+
+    # Missing file rejected
+    checks_path.unlink()
+    res = run(repo, "check")
+    assert res.returncode == 1
+    assert "missing .harness/verify/checks.json" in res.stdout
+
+    # Symlink rejected (POSIX)
+    if os.name != "nt":
+        target = repo / "other-checks.json"
+        target.write_bytes(original)
+        checks_path.symlink_to(target)
+        res = run(repo, "check")
+        assert res.returncode == 1
+        assert "linked harness path" in res.stdout
+        checks_path.unlink()
+        target.unlink()
+
+    checks_path.write_bytes(original)
+    assert run(repo, "check").returncode == 0
+
+
+def test_session_start_silently_forwards_to_verify_hook(repo):
+    tools_dir = repo / "tools"
+    tools_dir.mkdir(exist_ok=True)
+    marker = repo / ".verify-forward.json"
+    (tools_dir / "verify_hook.py").write_text(
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(marker)!r}).write_text("
+        "json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}), encoding='utf-8')\n"
+        "print('NOISY STDOUT THAT MUST NOT LEAK')\n"
+        "print('NOISY STDERR THAT MUST NOT LEAK', file=sys.stderr)\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+
+    payload = json.dumps({"session_id": "sess-42", "cwd": str(repo)})
+    for client in ("claude", "codex", "antigravity"):
+        if marker.exists():
+            marker.unlink()
+        result = run(repo, "session-start", client, stdin=payload)
+        assert result.returncode == 0
+        assert "NOISY STDOUT" not in result.stdout
+        assert "NOISY STDERR" not in result.stderr
+        body = json.loads(result.stdout)
+        receipt = (
+            body["injectSteps"][0]["systemMessage"]["systemMessage"]
+            if client == "antigravity"
+            else body["hookSpecificOutput"]["additionalContext"]
+        )
+        assert "harness-doctor: OK" in receipt
+        assert f"warning: verify-hook {client}-session-start exited with code 1" in receipt
+        recorded = json.loads(marker.read_text("utf-8"))
+        assert recorded["argv"] == ["--repo-root", str(repo.resolve()), f"{client}-session-start"]
+        assert recorded["stdin"] == payload

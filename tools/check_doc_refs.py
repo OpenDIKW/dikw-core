@@ -26,7 +26,7 @@ Routes (``/v1/...``) are a deliberate follow-up: FastAPI path-template
 normalization (param-name + ``:path`` converter differences) carries enough
 false-positive risk that it is not worth shipping in this first advisory pass.
 
-Doc set: ``AGENTS.md`` + ``docs/**/*.md`` + ``README.md`` + ``harness/**/*.md``.
+Doc set: ``AGENTS.md`` + ``docs/**/*.md`` + ``README.md`` + ``.harness/**/*.md``.
 ``CHANGELOG.md`` is excluded — it is a historical record that intentionally cites
 removed verbs/vars.
 
@@ -176,7 +176,7 @@ def _iter_doc_files(repo_root: Path) -> list[Path]:
         files.extend(
             p for p in sorted(docs_dir.rglob("*.md")) if adr_dir not in p.parents
         )
-    files.extend(sorted((repo_root / "harness").rglob("*.md")))
+    files.extend(sorted((repo_root / ".harness").rglob("*.md")))
     return files
 
 

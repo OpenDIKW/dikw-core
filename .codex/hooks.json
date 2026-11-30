@@ -13,11 +13,21 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(Bash|exec_command|shell_command)$",
+        "matcher": "^(Bash|exec_command|shell_command|apply_patch|Edit|Write)$",
         "hooks": [
           {
             "type": "command",
             "command": "git -c \"alias.dikw-verify=!uv run --offline --no-project python tools/verify_hook.py codex-pretool\" dikw-verify"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c \"alias.dikw-stop=!uv run --offline --no-project python tools/verify_hook.py codex-stop || true\" dikw-stop"
           }
         ]
       }

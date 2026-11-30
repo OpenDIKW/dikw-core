@@ -179,11 +179,11 @@ def test_allowlisted_future_verb_passes(tmp_path: Path) -> None:
 
 
 def test_harness_skills_dir_is_scanned(tmp_path: Path) -> None:
-    """Skill docs under ``harness/skills/`` cite CLI verbs and env vars the
+    """Skill docs under ``.harness/skills/`` cite CLI verbs and env vars the
     same way ``docs/**`` does — a typo'd verb there drifts silently unless the
     gate scans them too."""
     repo = _make_repo(tmp_path, "clean doc\n")
-    skill = repo / "harness" / "skills" / "my-skill"
+    skill = repo / ".harness" / "skills" / "my-skill"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text(
         "Run `dikw client bogus` then set `DIKW_BOGUS_VAR`.\n", encoding="utf-8"
@@ -194,11 +194,11 @@ def test_harness_skills_dir_is_scanned(tmp_path: Path) -> None:
 
 
 def test_harness_rules_dir_is_scanned(tmp_path: Path) -> None:
-    """Path-scoped rules under ``harness/rules/`` carry the area invariants that
+    """Path-scoped rules under ``.harness/rules/`` carry the area invariants that
     moved out of AGENTS.md — a renamed verb or env var there must still fail
     the gate."""
     repo = _make_repo(tmp_path, "clean doc\n")
-    rules = repo / "harness" / "rules"
+    rules = repo / ".harness" / "rules"
     rules.mkdir(parents=True)
     (rules / "area.md").write_text(
         "---\npaths:\n  - \"src/**\"\n---\n"
