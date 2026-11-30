@@ -44,51 +44,7 @@ from .tasks import (
 )
 from .wisdom_op import make_wisdom_write_runner
 
-# ---- op runners ---------------------------------------------------------
-
-
-async def _echo_runner(
-    reporter: Any, *, count: int = 5, delay_ms: int = 0
-) -> dict[str, Any]:
-    """Mock op for end-to-end testing.
-
-    Emits ``count`` progress events with a simulated phase plus a single
-    partial, then returns a result dict the manager wraps in the final
-    event. Honours cancellation between iterations.
-    """
-    for i in range(1, count + 1):
-        reporter.cancel_token().raise_if_cancelled()
-        await reporter.progress(
-            phase="echo",
-            current=i,
-            total=count,
-            detail={"step": i},
-        )
-        if delay_ms > 0:
-            await asyncio.sleep(delay_ms / 1000)
-        else:
-            # Yield so a test can race a cancel against an in-flight
-            # task without flakiness, but short enough that the
-            # happy-path test finishes quickly.
-            await asyncio.sleep(0.0)
-    await reporter.partial("echo_done", {"count": count})
-    return {"echoed": count}
-
-
 # ---- request bodies -----------------------------------------------------
-
-
-class EchoSubmit(BaseModel):
-    """Phase 2 mock submit body. Real ops will define their own.
-
-    ``delay_ms`` is a test affordance — paces the runner's progress
-    emits so long-poll tests can race the handler's wake-up path
-    against actual event production. Default 0 leaves existing
-    behaviour unchanged.
-    """
-
-    count: int = 5
-    delay_ms: int = Field(default=0, ge=0, le=10000)
 
 
 class IngestSubmit(BaseModel):
@@ -361,29 +317,6 @@ class EventsPage(BaseModel):
 
 def make_router(*, auth_dep: Any) -> APIRouter:
     router = APIRouter(prefix="/v1", dependencies=[Depends(auth_dep)])
-
-    # ---- submit echo (Phase 2 only) -----------------------------------
-
-    @router.post("/echo", response_model=TaskHandle)
-    async def submit_echo(
-        request: Request,
-        body: EchoSubmit = Body(default_factory=EchoSubmit),
-    ) -> TaskHandle:
-        rt: ServerRuntime = get_runtime(request.app)
-        count = max(1, int(body.count))
-        delay_ms = int(body.delay_ms)
-
-        async def _runner(reporter: Any) -> dict[str, Any]:
-            return await _echo_runner(reporter, count=count, delay_ms=delay_ms)
-
-        runner: TaskRunner = _runner
-        row = await rt.manager.submit(
-            op="echo",
-            runner=runner,
-            params={"count": count, "delay_ms": delay_ms},
-            base_id=rt.base_id,
-        )
-        return _handle(row)
 
     @router.post("/ingest", response_model=TaskHandle)
     async def submit_ingest(
