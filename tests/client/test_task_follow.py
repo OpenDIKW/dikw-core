@@ -12,7 +12,7 @@ Contract under test:
 * Pages through the full event tape — backlog plus tail — without
   duplicates or gaps.
 
-Tests use the in-memory ASGI ``client_transport`` fixture plus the
+Tests use the in-memory ASGI ``echo_transport`` fixture plus the
 echo runner's ``delay_ms`` knob (per Step 5) to exercise the live
 wake-up path deterministically.
 """
@@ -42,15 +42,15 @@ class _CollectingRenderer:
 
 @pytest.mark.asyncio
 async def test_follow_to_terminal_returns_succeeded(
-    client_transport: Transport,
+    echo_transport: Transport,
 ) -> None:
-    handle = await client_transport.post_json(
+    handle = await echo_transport.post_json(
         "/v1/echo", json_body={"count": 3}
     )
     task_id = str(handle["task_id"])
 
     status, payload = await follow_to_terminal(
-        client_transport, task_id, poll_wait=5
+        echo_transport, task_id, poll_wait=5
     )
     assert status == "succeeded"
     assert payload is not None and payload.get("echoed") == 3
@@ -58,16 +58,16 @@ async def test_follow_to_terminal_returns_succeeded(
 
 @pytest.mark.asyncio
 async def test_follow_to_terminal_pumps_events_to_renderer(
-    client_transport: Transport,
+    echo_transport: Transport,
 ) -> None:
-    handle = await client_transport.post_json(
+    handle = await echo_transport.post_json(
         "/v1/echo", json_body={"count": 4}
     )
     task_id = str(handle["task_id"])
     renderer = _CollectingRenderer()
 
     status, _ = await follow_to_terminal(
-        client_transport, task_id, renderer=renderer, poll_wait=5
+        echo_transport, task_id, renderer=renderer, poll_wait=5
     )
     assert status == "succeeded"
     types = [e.get("type") for e in renderer.events]
@@ -79,18 +79,18 @@ async def test_follow_to_terminal_pumps_events_to_renderer(
 
 @pytest.mark.asyncio
 async def test_follow_to_terminal_pages_through_backlog(
-    client_transport: Transport,
+    echo_transport: Transport,
 ) -> None:
     """A small ``page_limit`` forces multiple paged GETs; every event
     must surface exactly once, in seq order."""
-    handle = await client_transport.post_json(
+    handle = await echo_transport.post_json(
         "/v1/echo", json_body={"count": 12}
     )
     task_id = str(handle["task_id"])
     renderer = _CollectingRenderer()
 
     status, _ = await follow_to_terminal(
-        client_transport,
+        echo_transport,
         task_id,
         renderer=renderer,
         poll_wait=5,
@@ -105,21 +105,21 @@ async def test_follow_to_terminal_pages_through_backlog(
 
 @pytest.mark.asyncio
 async def test_follow_to_terminal_cancelled_returns_cancelled(
-    client_transport: Transport,
+    echo_transport: Transport,
 ) -> None:
-    handle = await client_transport.post_json(
+    handle = await echo_transport.post_json(
         "/v1/echo", json_body={"count": 50, "delay_ms": 80}
     )
     task_id = str(handle["task_id"])
 
     async def _cancel_soon() -> None:
         await asyncio.sleep(0.1)
-        await client_transport.post_json(f"/v1/tasks/{task_id}/cancel")
+        await echo_transport.post_json(f"/v1/tasks/{task_id}/cancel")
 
     cancel_task = asyncio.create_task(_cancel_soon())
     try:
         status, _ = await follow_to_terminal(
-            client_transport, task_id, poll_wait=5
+            echo_transport, task_id, poll_wait=5
         )
     finally:
         await cancel_task
@@ -128,22 +128,22 @@ async def test_follow_to_terminal_cancelled_returns_cancelled(
 
 @pytest.mark.asyncio
 async def test_follow_to_terminal_total_timeout_raises(
-    client_transport: Transport,
+    echo_transport: Transport,
 ) -> None:
     """``total_timeout`` is a client-side budget — when it fires we
     raise ``TimeoutError`` and the CLI maps it to exit 124. The task
     itself is left running (not auto-cancelled)."""
-    handle = await client_transport.post_json(
+    handle = await echo_transport.post_json(
         "/v1/echo", json_body={"count": 30, "delay_ms": 200}
     )
     task_id = str(handle["task_id"])
 
     with pytest.raises(TimeoutError):
         await follow_to_terminal(
-            client_transport,
+            echo_transport,
             task_id,
             poll_wait=1,
             total_timeout=0.4,
         )
     # Cleanup so the runner doesn't leak past the test.
-    await client_transport.post_json(f"/v1/tasks/{task_id}/cancel")
+    await echo_transport.post_json(f"/v1/tasks/{task_id}/cancel")

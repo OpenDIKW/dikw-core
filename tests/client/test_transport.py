@@ -167,19 +167,19 @@ async def _wait_events_final(
 
 @pytest.mark.asyncio
 async def test_get_task_events_page_basic(
-    client_transport: Transport,
+    echo_transport: Transport,
 ) -> None:
     """``get_task_events_page`` returns the cursor JSON shape verbatim.
 
     Submits a tiny echo task, waits for its event tape to reach ``final``, then
     verifies the ``EventsPage`` dict as decoded JSON (no streaming, no shape
     massaging at the transport layer)."""
-    handle = await client_transport.post_json(
+    handle = await echo_transport.post_json(
         "/v1/echo", json_body={"count": 2}
     )
     task_id = str(handle["task_id"])
 
-    page = await _wait_events_final(client_transport, task_id)
+    page = await _wait_events_final(echo_transport, task_id)
     assert isinstance(page, dict)
     assert page["task_id"] == task_id
     assert page["task_status"] in {"succeeded", "failed", "cancelled"}
@@ -192,20 +192,20 @@ async def test_get_task_events_page_basic(
 
 @pytest.mark.asyncio
 async def test_get_task_events_page_passes_params(
-    client_transport: Transport,
+    echo_transport: Transport,
 ) -> None:
     """``from_seq`` / ``limit`` / ``wait`` must be wired through to the
     query string — easy to forget when the helper grows defaults."""
-    handle = await client_transport.post_json(
+    handle = await echo_transport.post_json(
         "/v1/echo", json_body={"count": 5}
     )
     task_id = str(handle["task_id"])
 
-    await _wait_events_final(client_transport, task_id)
+    await _wait_events_final(echo_transport, task_id)
 
     # limit=2 must actually cap the page — proves ``limit`` reaches the
     # server, not just defaulted client-side.
-    page = await client_transport.get_task_events_page(
+    page = await echo_transport.get_task_events_page(
         task_id, from_seq=0, limit=2, wait=0
     )
     assert len(page["events"]) == 2

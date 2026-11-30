@@ -36,6 +36,7 @@ from dikw_core.server.auth import AuthConfig
 from dikw_core.server.runtime import ServerRuntime, build_runtime, teardown_runtime
 from dikw_core.server.tasks import SqliteTaskStore, TaskManager
 
+from .._echo_route import mount_echo_route
 from ..fakes import FakeEmbeddings, init_test_base
 
 FIXTURES_NOTES = Path(__file__).parent.parent / "fixtures" / "notes"
@@ -66,7 +67,9 @@ def _build_test_app(rt: ServerRuntime) -> FastAPI:
     async def _factory() -> ServerRuntime:
         return rt
 
-    return build_app(runtime_factory=_factory, auth=rt.auth)
+    app = build_app(runtime_factory=_factory, auth=rt.auth)
+    mount_echo_route(app, auth=rt.auth)
+    return app
 
 
 @pytest.fixture()
