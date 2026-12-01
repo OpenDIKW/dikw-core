@@ -21,10 +21,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-import frontmatter
-
 from ....md_inspect import extract_image_refs
 from ....schemas import WisdomStatus
+from ....yaml_safe import load_frontmatter
 from .base import ParsedDocument
 
 # Backwards-compatible alias for existing callers.
@@ -60,7 +59,7 @@ def _parse_status(raw: Any) -> WisdomStatus | None:
 
 def parse_text(*, path: str, text: str, mtime: float) -> ParsedDocument:
     """Parse raw markdown text. Exposed so callers can test without filesystem I/O."""
-    post = frontmatter.loads(text)
+    post = load_frontmatter(text)
     body = post.content
     fm: dict[str, Any] = dict(post.metadata)
 

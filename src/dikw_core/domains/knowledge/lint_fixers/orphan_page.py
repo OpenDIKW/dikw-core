@@ -30,11 +30,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import frontmatter
-
 from .... import prompts
 from ....schemas import Layer, LinkType
 from ....storage.base import NotSupported
+from ....yaml_safe import load_frontmatter
 from ..links import normalize_base, parse_links
 from ..lint import LintKind
 from ..lint_fix import (
@@ -435,7 +434,7 @@ def _propose_delete_stub(
         return None
     file_bytes = abs_path.read_bytes()
     try:
-        post = frontmatter.loads(file_bytes.decode("utf-8"))
+        post = load_frontmatter(file_bytes.decode("utf-8"))
     except Exception:
         return None
     body = post.content.strip()
@@ -497,7 +496,7 @@ def _build_link_proposal(
         return None
     file_bytes = parent_abs.read_bytes()
     try:
-        post = frontmatter.loads(file_bytes.decode("utf-8"))
+        post = load_frontmatter(file_bytes.decode("utf-8"))
     except Exception:
         return None
     if not orphan_meta.title:
@@ -588,8 +587,8 @@ async def _propose_merge_into_existing(
     parent_bytes = parent_abs.read_bytes()
     orphan_bytes = orphan_abs.read_bytes()
     try:
-        parent_post = frontmatter.loads(parent_bytes.decode("utf-8"))
-        orphan_post = frontmatter.loads(orphan_bytes.decode("utf-8"))
+        parent_post = load_frontmatter(parent_bytes.decode("utf-8"))
+        orphan_post = load_frontmatter(orphan_bytes.decode("utf-8"))
     except Exception:
         return None
 
@@ -787,7 +786,7 @@ def _propose_mark_as_leaf(
         return None
     file_bytes = abs_path.read_bytes()
     try:
-        post = frontmatter.loads(file_bytes.decode("utf-8"))
+        post = load_frontmatter(file_bytes.decode("utf-8"))
     except Exception:
         # Corrupted frontmatter; skip rather than rewrite a malformed
         # YAML block. The user can hand-edit and re-run propose.

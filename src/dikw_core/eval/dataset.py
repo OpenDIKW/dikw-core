@@ -40,6 +40,8 @@ from pydantic import (
     model_validator,
 )
 
+from ..yaml_safe import safe_load_yaml
+
 # Retrieval metrics — gated by ``run_eval``. ``ndcg_at_10`` / ``recall_at_100``
 # are added for public-benchmark calibration (BEIR / CMTEB report these as
 # defaults); the dogfood mvp dataset does not have to set them.
@@ -587,12 +589,30 @@ def _parse_judge_section(raw: Any) -> JudgeSection:
     return _parse_optional_section(raw, name="judge", model_cls=JudgeSection)
 
 
+def _read_yaml(path: Path) -> Any:
+    """Load a dataset YAML file with unconditional alias/anchor/merge-key
+    rejection and nesting-depth caps, translating YAML errors into
+    :class:`DatasetError`. Linear node/raw size caps are left unbounded here
+    so large official benchmark splits (e.g. BEIR ``queries.yaml``) keep
+    loading without risking exponential YAML expansion."""
+    try:
+        return (
+            safe_load_yaml(
+                path.read_text(encoding="utf-8"),
+                enforce_size_limits=False,
+            )
+            or {}
+        )
+    except yaml.YAMLError as e:
+        raise DatasetError(f"{path}: invalid YAML: {e}") from e
+
+
 def _load_expected(path: Path) -> ExpectedSpec | None:
     """Load ``expected.yaml`` if present; absent → None (metric skipped)."""
     e_path = path / "expected.yaml"
     if not e_path.is_file():
         return None
-    raw = yaml.safe_load(e_path.read_text(encoding="utf-8")) or {}
+    raw = _read_yaml(e_path)
     if not isinstance(raw, dict):
         raise DatasetError(f"{e_path}: top-level YAML must be a mapping")
     try:
@@ -670,7 +690,7 @@ def _load_dataset_yaml(path: Path) -> Mapping[str, Any]:
     meta_path = path / "dataset.yaml"
     if not meta_path.is_file():
         raise DatasetError(f"missing dataset.yaml at {meta_path}")
-    raw = yaml.safe_load(meta_path.read_text(encoding="utf-8")) or {}
+    raw = _read_yaml(meta_path)
     if not isinstance(raw, dict):
         raise DatasetError(f"{meta_path}: top-level YAML must be a mapping")
     return raw
@@ -692,7 +712,7 @@ def _load_queries(path: Path) -> list[Query]:
     q_path = path / "queries.yaml"
     if not q_path.is_file():
         raise DatasetError(f"missing queries.yaml at {q_path}")
-    raw = yaml.safe_load(q_path.read_text(encoding="utf-8")) or {}
+    raw = _read_yaml(q_path)
     items = raw.get("queries") if isinstance(raw, dict) else None
     if not isinstance(items, list) or not items:
         raise DatasetError(f"{q_path}: expected at least one query under 'queries:'")
@@ -712,7 +732,7 @@ def _load_targets(path: Path) -> TargetsSpec:
     t_path = path / "targets.yaml"
     if not t_path.is_file():
         return TargetsSpec()
-    raw = yaml.safe_load(t_path.read_text(encoding="utf-8")) or {}
+    raw = _read_yaml(t_path)
     if not isinstance(raw, dict):
         raise DatasetError(f"{t_path}: top-level YAML must be a mapping")
     try:

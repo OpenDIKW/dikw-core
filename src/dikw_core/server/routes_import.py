@@ -35,6 +35,7 @@ from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from ..md_inspect import find_outside_root_refs, package_sha256, sha256_file
+from ..yaml_safe import YAMLSecurityError
 from ._time import isoformat_utc_ms
 from .errors import BadRequest
 from .runtime import ServerRuntime, get_runtime
@@ -667,7 +668,14 @@ def _verify_markdown_refs(staging_root: Path, manifest: Manifest) -> None:
         abs_md = staging_root / rel
         if not abs_md.is_file():
             continue
-        outside = find_outside_root_refs(abs_md, project_root=sources_root)
+        try:
+            outside = find_outside_root_refs(abs_md, project_root=sources_root)
+        except YAMLSecurityError as e:
+            raise BadRequest(
+                f"markdown file {rel!r} has unsafe YAML front-matter: {e}",
+                code="import_frontmatter_unsafe",
+                detail={"md_path": rel},
+            ) from e
         if outside:
             raise BadRequest(
                 f"markdown file {rel!r} contains image references outside "

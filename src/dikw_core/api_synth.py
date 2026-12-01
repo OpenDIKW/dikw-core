@@ -74,6 +74,7 @@ from .schemas import (
 from .storage import Storage
 from .storage.base import NotSupported
 from .telemetry import DIKW_LAYER, DIKW_OP, record_synth_metrics, traced_op
+from .yaml_safe import YAMLSecurityError
 
 logger = logging.getLogger(__name__)
 
@@ -399,7 +400,25 @@ async def synthesize(
             for page in deduped:
                 doc_id = _doc_id_for(Layer.KNOWLEDGE, page.path)
                 pre_existing = await storage.get_document(doc_id)
-                write_page(root, page)
+                try:
+                    write_page(root, page)
+                except YAMLSecurityError as e:
+                    # Rejected before disk was touched — keep any existing
+                    # active index intact, record as a per-page failure, and
+                    # continue with the remaining pages in this batch.
+                    src_persist_failed = True
+                    msg = f"{type(e).__name__}: {e}"
+                    report = _sr_replace(
+                        report,
+                        persist_errors=(
+                            *report.persist_errors,
+                            PagePersistError(path=page.path, message=msg),
+                        ),
+                    )
+                    await _reporter.partial(
+                        "page_error", {"path": page.path, "message": msg}
+                    )
+                    continue
                 try:
                     page_unresolved = await _persist_knowledge_page(
                         storage=storage,

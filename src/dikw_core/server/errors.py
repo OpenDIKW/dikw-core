@@ -61,6 +61,11 @@ class Conflict(ApiError):
     default_code = "conflict"
 
 
+class UnprocessableEntity(ApiError):
+    status_code = 422
+    default_code = "unprocessable_entity"
+
+
 def _envelope(err: ApiError) -> dict[str, Any]:
     body: dict[str, Any] = {"code": err.code, "message": err.message}
     if err.detail is not None:
@@ -80,5 +85,6 @@ __all__ = [
     "Conflict",
     "NotFoundError",
     "Unauthorized",
+    "UnprocessableEntity",
     "install_handlers",
 ]

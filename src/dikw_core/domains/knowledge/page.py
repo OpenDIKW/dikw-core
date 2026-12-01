@@ -28,6 +28,7 @@ from typing import Any
 
 import frontmatter
 
+from ...yaml_safe import load_frontmatter, validate_frontmatter_for_json
 from .._atomic import atomic_write_text
 
 _SLUG_ILLEGAL = re.compile(r"[^a-z0-9]+")
@@ -138,7 +139,7 @@ def read_page(root: Path, path: str) -> KnowledgePage:
     abs_path = (root / path).resolve()
     if not abs_path.is_file():
         raise FileNotFoundError(path)
-    post = frontmatter.load(str(abs_path))
+    post = load_frontmatter(abs_path.read_text(encoding="utf-8"))
     meta = dict(post.metadata)
     # ``tags`` and ``sources`` go through the shared malformed-shape
     # guard for the same reason ``persist_knowledge`` / ``run_lint`` /
@@ -167,20 +168,9 @@ def read_page(root: Path, path: str) -> KnowledgePage:
     )
 
 
-def write_page(root: Path, page: KnowledgePage) -> Path:
-    """Serialize ``page`` to disk under ``root / page.path``. Returns the absolute path."""
-    abs_path = (root / page.path).resolve()
-    # Defense in depth: refuse a page.path that escapes the base before any
-    # mkdir/write. The synth parser rejects traversal paths upstream
-    # (#146/#149), but write_page is a shared sink (lint-apply + future
-    # writers) so it guards its own input. Mirrors write_wisdom_file.
-    try:
-        abs_path.relative_to(root.resolve())
-    except ValueError as exc:
-        raise ValueError(
-            f"knowledge page path {page.path!r} resolves outside base {root!s}"
-        ) from exc
-    abs_path.parent.mkdir(parents=True, exist_ok=True)
+def render_page(page: KnowledgePage) -> str:
+    """Serialize ``page`` to Markdown + YAML front-matter and validate the
+    front-matter budget and round-trip safety BEFORE touching disk."""
     meta: dict[str, Any] = {
         "id": page.id,
         "category": page.category,
@@ -199,10 +189,30 @@ def write_page(root: Path, page: KnowledgePage) -> Path:
     meta.update(
         {k: v for k, v in page.extras.items() if k not in _RESERVED_FRONTMATTER_KEYS}
     )
+    validate_frontmatter_for_json(meta)
     post = frontmatter.Post(page.body.rstrip() + "\n")
     post.metadata.update(meta)
-    serialized = frontmatter.dumps(post)
-    atomic_write_text(abs_path, serialized + "\n")
+    rendered = f"{frontmatter.dumps(post)}\n"
+    load_frontmatter(rendered)
+    return rendered
+
+
+def write_page(root: Path, page: KnowledgePage) -> Path:
+    """Serialize ``page`` to disk under ``root / page.path``. Returns the absolute path."""
+    abs_path = (root / page.path).resolve()
+    # Defense in depth: refuse a page.path that escapes the base before any
+    # mkdir/write. The synth parser rejects traversal paths upstream
+    # (#146/#149), but write_page is a shared sink (lint-apply + future
+    # writers) so it guards its own input. Mirrors write_wisdom_file.
+    try:
+        abs_path.relative_to(root.resolve())
+    except ValueError as exc:
+        raise ValueError(
+            f"knowledge page path {page.path!r} resolves outside base {root!s}"
+        ) from exc
+    rendered = render_page(page)
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(abs_path, rendered)
     return abs_path
 
 

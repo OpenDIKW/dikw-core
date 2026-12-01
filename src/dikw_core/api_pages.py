@@ -33,6 +33,7 @@ from .schemas import (
     PageReadResult,
 )
 from .storage import Storage
+from .yaml_safe import YAMLSecurityError, validate_frontmatter_for_json
 
 
 async def _collect_page_assets(
@@ -188,7 +189,14 @@ async def read_page(
             raise PageNotFound(path)
         try:
             parsed = parse_any(abs_path, rel_path=match.path)
-            return parsed.body, parsed.hash, parsed.frontmatter
+            safe_fm = validate_frontmatter_for_json(parsed.frontmatter)
+            return parsed.body, parsed.hash, safe_fm
+        except YAMLSecurityError:
+            # Fail closed on unsafe or over-budget front-matter (aliases,
+            # anchors, merge keys, excessive nesting, or oversized JSON
+            # payload) rather than silently falling back or encoding a
+            # giant response.
+            raise
         except Exception:
             # Parse failure (e.g. user broke the YAML front-matter
             # externally) — degrade gracefully: serve the raw text, drop

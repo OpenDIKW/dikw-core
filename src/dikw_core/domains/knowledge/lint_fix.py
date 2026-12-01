@@ -34,13 +34,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-import frontmatter
 from pydantic import BaseModel, Field
 
 from ...config import DikwConfig
 from ...providers.base import EmbeddingProvider, LLMProvider
 from ...schemas import KnowledgePersistResult, Layer, WisdomPersistResult
 from ...storage.base import Storage
+from ...yaml_safe import YAMLSecurityError, load_frontmatter
 from ..data.backends import parse_any
 from ..data.hashing import hash_bytes, hash_file
 from ..data.path_norm import doc_id_for
@@ -53,6 +53,7 @@ from .page import (
     build_page,
     category_from_path,
     path_slug_title,
+    render_page,
     write_page,
 )
 from .page_index import persist_knowledge
@@ -1035,7 +1036,18 @@ async def run_lint_apply(
         doc_id = path_to_doc_id.get(path)
         if doc_id is None:
             continue
-        body = frontmatter.loads(abs_path.read_text(encoding="utf-8")).content
+        try:
+            body = load_frontmatter(abs_path.read_text(encoding="utf-8")).content
+        except Exception as e:
+            logger.warning(
+                "lint apply: skipping referrer link rescan for %s (%s)",
+                path,
+                e,
+            )
+            persist_errors.append(
+                {"path": path, "message": f"{type(e).__name__}: {e}"}
+            )
+            continue
         parsed_links_ = parse_links(body)
         resolved, _ = resolve_links(
             doc_id,
@@ -1214,6 +1226,10 @@ def _preflight_proposal(
         if op.kind == "create_page":
             if _exists(op.path):
                 return f"create_page would collide: {op.path!r} already exists"
+            try:
+                render_page(_build_page_from_op(op))
+            except (ValueError, YAMLSecurityError) as e:
+                return f"create_page on {op.path!r} has unsafe front-matter: {e}"
             sim_created.add(op.path)
             sim_deleted.discard(op.path)
         elif op.kind == "update_page":
@@ -1222,6 +1238,10 @@ def _preflight_proposal(
             )
             if gate is not None:
                 return gate
+            try:
+                render_page(_build_page_from_op(op))
+            except (ValueError, YAMLSecurityError) as e:
+                return f"update_page on {op.path!r} has unsafe front-matter: {e}"
         elif op.kind == "delete_page":
             gate = _preflight_hash_gate(
                 op, abs_path=abs_path, exists=_exists, sim_created=sim_created
@@ -1374,7 +1394,7 @@ async def _apply_one_op(
         try:
             page = _build_page_from_op(op)
             write_page(base_root, page)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, YAMLSecurityError) as e:
             return _skip(proposal_id, op, f"write_page failed: {e}")
         return None
 

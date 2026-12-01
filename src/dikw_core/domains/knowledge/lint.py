@@ -45,10 +45,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-import frontmatter
-
 from ...schemas import Layer, LinkType, WisdomStatus
 from ...storage.base import Storage
+from ...yaml_safe import load_frontmatter
 from ..data.backends import supported_extensions
 from ..data.backends.markdown import content_hash
 from ..data.path_norm import normalize_path
@@ -434,7 +433,7 @@ async def run_lint(
     for doc in live_page_docs:
         abs_path = (root / doc.path).resolve()
         try:
-            post = frontmatter.load(str(abs_path))
+            post = load_frontmatter(abs_path.read_text(encoding="utf-8"))
         except Exception:
             # File vanished between the up-front missing scan and here (a rare
             # race), or unparseable frontmatter — skip; the next lint pass

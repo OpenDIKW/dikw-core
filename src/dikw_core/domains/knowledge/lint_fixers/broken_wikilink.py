@@ -38,12 +38,11 @@ import uuid
 from difflib import SequenceMatcher
 from typing import Any, NoReturn
 
-import frontmatter
-
 from .... import prompts
 from ....providers import build_embedder
 from ....schemas import Hit, Layer
 from ....storage.base import NotSupported
+from ....yaml_safe import load_frontmatter
 from ...info.search import HybridSearcher
 from ..links import _normalize_base, _normalize_for_match
 from ..lint import LintKind
@@ -137,7 +136,7 @@ class BrokenWikilinkFixer:
         # payload. Avoids the second disk roundtrip ``frontmatter.load
         # + file_sha256`` would do.
         file_bytes = abs_path.read_bytes()
-        post = frontmatter.loads(file_bytes.decode("utf-8"))
+        post = load_frontmatter(file_bytes.decode("utf-8"))
         body = post.content
         old = f"[[{target}]]"
         new = f"[[{best_title}]]"
@@ -233,7 +232,7 @@ async def _propose_llm_grounded(
     src_abs = (ctx.base_root / issue.path).resolve()
     if not src_abs.is_file():
         return None
-    body = frontmatter.loads(src_abs.read_text(encoding="utf-8")).content
+    body = load_frontmatter(src_abs.read_text(encoding="utf-8")).content
     excerpt = _excerpt_around_line(body, issue.line, window=_CONTEXT_WINDOW_LINES)
 
     hits = await _collect_evidence(ctx, canonical_target, excerpt, issue.path)
