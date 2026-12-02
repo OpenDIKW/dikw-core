@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import json
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +24,10 @@ from dikw_core.domains.data.backends.markdown import parse_text
 from dikw_core.domains.knowledge.lint_fix import (
     FixOperation,
     FixProposal,
+    FixProposalReport,
     _preflight_proposal,
     file_sha256,
+    run_lint_apply,
 )
 from dikw_core.domains.knowledge.page import (
     build_page,
@@ -40,15 +43,17 @@ from dikw_core.domains.knowledge.synthesize import (
 from dikw_core.domains.trash import move_to_trash
 from dikw_core.eval.dataset import DatasetError, load_dataset
 from dikw_core.md_inspect import find_outside_root_refs, inspect_markdown
+from dikw_core.progress import NoopReporter
 from dikw_core.schemas import Layer, PageReadResult
 from dikw_core.yaml_safe import (
     YAMLSecurityError,
+    _check_depth_and_cycles,
     load_frontmatter,
     safe_load_yaml,
     validate_frontmatter_for_json,
 )
 
-from .fakes import FakeEmbeddings, init_test_base
+from .fakes import FakeEmbeddings, FakeLLM, init_test_base
 
 # Tiny harmless YAML payloads — small enough to be completely safe even if
 # parsed by an unhardened loader, while exercising alias/anchor/merge rejection.
@@ -553,3 +558,306 @@ def test_eval_dataset_allows_large_linear_yaml_while_blocking_aliases(
     monkeypatch.setattr(yaml_safe, "DEFAULT_MAX_YAML_NODES", 3)
     spec = load_dataset(ds)
     assert spec.name == "toy"
+
+
+# ---- 5. Additional observable edge cases & review regressions -----------
+
+
+def test_yaml_safe_edge_cases_aliases_bytes_keys_json_and_cycles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Undefined alias without prior anchor triggers AliasEvent branch directly.
+    with pytest.raises(YAMLSecurityError, match=r"aliases are not allowed"):
+        safe_load_yaml("a: *missing\n")
+
+    # enforce_size_limits=False still honours an explicit max_raw_bytes override.
+    with pytest.raises(YAMLSecurityError, match=r"raw size"):
+        safe_load_yaml(
+            "a: " + "x" * 40,
+            enforce_size_limits=False,
+            max_raw_bytes=20,
+        )
+
+    # Integer within int_max_str_digits but larger than remaining JSON byte budget.
+    with pytest.raises(YAMLSecurityError, match=r"size|bytes"):
+        validate_frontmatter_for_json({"n": 10**50}, max_bytes=20)
+
+    # Bytes fast pre-check and non-UTF-8 conservative 6x escape bound.
+    with pytest.raises(YAMLSecurityError, match=r"size|bytes"):
+        validate_frontmatter_for_json({"b": b"x" * 30}, max_bytes=20)
+    assert validate_frontmatter_for_json({"b": b"\xff\xfe"}, max_bytes=32) == {
+        "b": b"\xff\xfe"
+    }
+    with pytest.raises(YAMLSecurityError, match=r"size|bytes"):
+        validate_frontmatter_for_json({"b": b"\xff\xfe"}, max_bytes=16)
+
+    # Nested list depth exceeded, tight [] and {} container budgets.
+    with pytest.raises(YAMLSecurityError, match=r"depth"):
+        validate_frontmatter_for_json({"a": [[["x"]]]}, max_depth=3)
+    with pytest.raises(YAMLSecurityError, match=r"size|bytes"):
+        validate_frontmatter_for_json({"a": []}, max_bytes=7)
+    with pytest.raises(YAMLSecurityError, match=r"size|bytes"):
+        validate_frontmatter_for_json({"a": {}}, max_bytes=7)
+
+    # Non-string mapping keys (int, tuple), oversized key pre-check & post-escape check.
+    assert validate_frontmatter_for_json(
+        {1: "a", (2, 3): "b"}, max_bytes=64
+    ) == {1: "a", (2, 3): "b"}
+    with pytest.raises(YAMLSecurityError, match=r"size|bytes"):
+        validate_frontmatter_for_json({"long_key_name": 1}, max_bytes=10)
+    with pytest.raises(YAMLSecurityError, match=r"size|bytes"):
+        validate_frontmatter_for_json({'""': 1}, max_bytes=8)
+
+    # Custom Python value fallback uses repr length safely.
+    marker = object()
+    assert validate_frontmatter_for_json({"obj": marker}, max_bytes=256) == {
+        "obj": marker
+    }
+
+    # enforce_json_budget=False still rejects over-deep lists/dicts and cycles.
+    with pytest.raises(YAMLSecurityError, match=r"depth"):
+        load_frontmatter(
+            '{\n"a": [[1]]\n}\n\nBody.\n',
+            max_depth=2,
+            enforce_json_budget=False,
+        )
+    with pytest.raises(YAMLSecurityError, match=r"depth"):
+        load_frontmatter(
+            '{\n"a": {"b": {"c": 1}}\n}\n\nBody.\n',
+            max_depth=2,
+            enforce_json_budget=False,
+        )
+    cyc_list: list[Any] = []
+    cyc_list.append(cyc_list)
+    with pytest.raises(YAMLSecurityError, match=r"circular"):
+        _check_depth_and_cycles(cyc_list, depth=0, max_depth=8, active_ids=set())
+    cyc_dict: dict[str, Any] = {}
+    cyc_dict["self"] = cyc_dict
+    with pytest.raises(YAMLSecurityError, match=r"circular"):
+        _check_depth_and_cycles(cyc_dict, depth=0, max_depth=8, active_ids=set())
+
+    # JSON front-matter: malformed syntax raises JSONDecodeError, decimal bigint
+    # and RecursionError fail closed as YAMLSecurityError.
+    with pytest.raises(json.JSONDecodeError):
+        load_frontmatter('{\n"a": \n}\n\nBody.\n')
+    with pytest.raises(YAMLSecurityError, match=r"integer|limit"):
+        load_frontmatter('{\n"n": ' + "9" * 4500 + "\n}\n\nBody.\n")
+
+    def _raise_recursion(_s: str) -> Any:
+        raise RecursionError("simulated deep json")
+
+    monkeypatch.setattr(yaml_safe.json, "loads", _raise_recursion)
+    with pytest.raises(YAMLSecurityError, match=r"depth"):
+        load_frontmatter('{\n"a": 1\n}\n\nBody.\n')
+
+
+@pytest.mark.asyncio
+async def test_lint_preserves_stored_inbound_links_when_referrer_frontmatter_is_rejected(
+    tmp_path: Path,
+) -> None:
+    """When an indexed wisdom page citing a knowledge page later gets an
+    unsafe YAML anchor on disk, ``lint`` must still count its stored outbound
+    wikilink so the cited knowledge page is not falsely flagged as
+    ``orphan_page`` (CodeRabbit PR #327 review)."""
+    init_test_base(tmp_path)
+    target = build_page(
+        title="Target Concept",
+        body="# Target Concept\n\nCore definition.\n",
+        category="concept",
+        sources=["sources/src.md"],
+    )
+    write_page(tmp_path, target)
+
+    cfg, _root, storage = await api_module._with_storage(tmp_path)
+    try:
+        await api_module._persist_knowledge_page(
+            storage=storage,
+            root=tmp_path,
+            page=target,
+            embedder=None,
+            embedding_model="fake",
+            text_version_id=None,
+            cjk_tokenizer=cfg.retrieval.cjk_tokenizer,
+        )
+    finally:
+        await storage.close()
+
+    wisdom_report = await api_module.write_wisdom_page(
+        tmp_path,
+        author="alice",
+        slug="cites-target",
+        title="Cites Target",
+        body="# Cites Target\n\nSee [[Target Concept]] for details.\n",
+        no_embed=True,
+    )
+
+    # Externally inject an unsafe YAML anchor into the wisdom page on disk.
+    (tmp_path / wisdom_report.path).write_text(
+        "---\ntitle: &t Cites Target\n---\n\n# Cites Target\n\nSee [[Target Concept]].\n",
+        encoding="utf-8",
+    )
+
+    lint_report = await api_module.lint(tmp_path)
+    orphan_paths = {
+        issue.path for issue in lint_report.issues if issue.kind == "orphan_page"
+    }
+    assert target.path not in orphan_paths
+
+
+def test_lint_preflight_rejects_over_budget_create_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_preflight_proposal`` rejects an over-budget ``create_page`` op before
+    any file write runs."""
+    monkeypatch.setattr(yaml_safe, "DEFAULT_MAX_FRONTMATTER_JSON_BYTES", 120)
+    proposal = FixProposal(
+        proposal_id="p-create",
+        issue_kind="broken_wikilink",
+        issue_path="knowledge/concept/ref.md",
+        issue_detail="broken wikilink",
+        rationale="create target",
+        source="llm",
+        operations=[
+            FixOperation(
+                kind="create_page",
+                path="knowledge/concept/new-page.md",
+                new_body="# New Page\n\nBody.\n",
+                new_frontmatter={
+                    "id": "k-1",
+                    "category": "concept",
+                    "title": "New Page",
+                    "created": "2026-01-01T00:00:00Z",
+                    "updated": "2026-01-01T00:00:00Z",
+                    "sources": [f"sources/s{i}.md" for i in range(20)],
+                },
+            )
+        ],
+    )
+    err = _preflight_proposal(
+        proposal=proposal, base_root=tmp_path, already_touched=set()
+    )
+    assert err is not None
+    assert "unsafe front-matter" in err
+
+
+@pytest.mark.asyncio
+async def test_lint_apply_records_unsafe_referrer_in_persist_errors_instead_of_aborting(
+    tmp_path: Path,
+) -> None:
+    """In Phase 2 referrer link rescan, a referrer edited with unsafe YAML
+    after proposal generation is recorded in ``persist_errors`` without
+    aborting the apply batch or discarding already-applied ops."""
+    init_test_base(tmp_path)
+    referrer = build_page(
+        title="Referrer",
+        body="# Referrer\n\nLinks to [[New Target]].\n",
+        category="concept",
+        sources=["sources/a.md"],
+    )
+    ref_abs = write_page(tmp_path, referrer)
+
+    cfg, _root, storage = await api_module._with_storage(tmp_path)
+    try:
+        await api_module._persist_knowledge_page(
+            storage=storage,
+            root=tmp_path,
+            page=referrer,
+            embedder=None,
+            embedding_model="fake",
+            text_version_id=None,
+            cjk_tokenizer=cfg.retrieval.cjk_tokenizer,
+        )
+
+        # Overwrite the referrer on disk with unsafe YAML alias front-matter.
+        ref_abs.write_text(_ALIAS_MD, encoding="utf-8")
+
+        report_in = FixProposalReport(
+            base_root=str(tmp_path),
+            proposals=[
+                FixProposal(
+                    proposal_id="p-ref",
+                    issue_kind="broken_wikilink",
+                    issue_path=referrer.path,
+                    issue_detail="missing target",
+                    rationale="create target page",
+                    source="llm",
+                    operations=[
+                        FixOperation(
+                            kind="create_page",
+                            path="knowledge/concept/new-target.md",
+                            new_body="# New Target\n\nCreated.\n",
+                            new_frontmatter={
+                                "id": "k-new",
+                                "category": "concept",
+                                "title": "New Target",
+                                "created": "2026-01-01T00:00:00Z",
+                                "updated": "2026-01-01T00:00:00Z",
+                                "sources": ["sources/a.md"],
+                            },
+                        )
+                    ],
+                )
+            ],
+        )
+        apply_report = await run_lint_apply(
+            proposal_report=report_in,
+            storage=storage,
+            base_root=tmp_path,
+            reporter=NoopReporter(),
+            cjk_tokenizer=cfg.retrieval.cjk_tokenizer,
+        )
+    finally:
+        await storage.close()
+
+    assert (tmp_path / "knowledge/concept/new-target.md").is_file()
+    assert len(apply_report.applied) == 1
+    assert any(
+        err["path"] == referrer.path and "YAMLSecurityError" in err["message"]
+        for err in apply_report.persist_errors
+    )
+
+
+@pytest.mark.asyncio
+async def test_synthesize_records_over_budget_page_as_persist_error_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When one synthesized page exceeds the front-matter JSON budget in
+    ``write_page``, ``synthesize`` records it in ``persist_errors``, avoids
+    touching disk for that page, and still persists sibling pages."""
+    init_test_base(tmp_path)
+    src = tmp_path / "sources" / "note.md"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text("# Source Note\n\nSome facts about alpha and beta.\n", encoding="utf-8")
+    await api_module.ingest(tmp_path, embedder=FakeEmbeddings())
+
+    big_tags = ", ".join(f"tag-{i:02d}-padding" for i in range(12))
+    llm_output = (
+        '<page category="concept" slug="too-big">\n'
+        "---\n"
+        f"tags: [{big_tags}]\n"
+        "---\n"
+        "# Too Big\n\nContent for oversized page.\n"
+        "</page>\n\n"
+        '<page category="concept" slug="just-right">\n'
+        "---\n"
+        "tags: [ok]\n"
+        "---\n"
+        "# Just Right\n\nContent for normal page.\n"
+        "</page>\n"
+    )
+
+    monkeypatch.setattr(yaml_safe, "DEFAULT_MAX_FRONTMATTER_JSON_BYTES", 240)
+    report = await api_module.synthesize(
+        tmp_path,
+        llm=FakeLLM(response_text=llm_output),
+        embedder=FakeEmbeddings(),
+    )
+
+    assert report.created == 1
+    assert not (tmp_path / "knowledge/concept/too-big.md").exists()
+    assert (tmp_path / "knowledge/concept/just-right.md").is_file()
+    assert any(
+        err.path == "knowledge/concept/too-big.md"
+        and "YAMLSecurityError" in err.message
+        for err in report.persist_errors
+    )

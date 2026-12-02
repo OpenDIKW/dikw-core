@@ -431,13 +431,22 @@ async def run_lint(
     )
 
     for doc in live_page_docs:
+        # Accumulate stored inbound wikilink counts BEFORE reading on-disk
+        # front-matter so an unparseable or unsafe front-matter on a
+        # referring K/W page (e.g. a wisdom page citing a knowledge page)
+        # never drops its stored outbound edges and falsely flags targets
+        # as ``orphan_page``.
+        for stored in await storage.links_from(doc.doc_id):
+            if stored.link_type is LinkType.WIKILINK:
+                inbound[stored.dst_path] += 1
+
         abs_path = (root / doc.path).resolve()
         try:
             post = load_frontmatter(abs_path.read_text(encoding="utf-8"))
         except Exception:
             # File vanished between the up-front missing scan and here (a rare
-            # race), or unparseable frontmatter — skip; the next lint pass
-            # reflects the settled state.
+            # race), or unparseable/unsafe frontmatter — skip disk checks; the
+            # next lint pass reflects the settled state.
             continue
         body = post.content
         skip_kinds = _read_lint_skip(post.metadata)
@@ -657,11 +666,6 @@ async def run_lint(
                         detail="; ".join(tsq),
                     )
                 )
-
-        # accumulate inbound link counts (resolved links from storage)
-        for stored in await storage.links_from(doc.doc_id):
-            if stored.link_type is LinkType.WIKILINK:
-                inbound[stored.dst_path] += 1
 
         # ``invalid_wisdom_status`` is wisdom-only — the parser already
         # collapsed unknown frontmatter values to ``None`` before they
