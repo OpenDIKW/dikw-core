@@ -28,9 +28,8 @@ import logging
 import uuid
 from typing import Any
 
-import frontmatter
-
 from .... import prompts
+from ....yaml_safe import load_frontmatter
 from ..lint import LintKind
 from ..lint_fix import (
     FixerContext,
@@ -88,7 +87,7 @@ class NonAtomicPageFixer:
         if not abs_path.is_file():
             return None
         file_bytes = abs_path.read_bytes()
-        post = frontmatter.loads(file_bytes.decode("utf-8"))
+        post = load_frontmatter(file_bytes.decode("utf-8"))
         body = post.content
         if not body.strip():
             return None

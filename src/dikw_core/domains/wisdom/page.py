@@ -21,6 +21,7 @@ from typing import Any
 import frontmatter
 
 from ...schemas import WisdomStatus
+from ...yaml_safe import load_frontmatter, validate_frontmatter_for_json
 from .._atomic import atomic_write_text
 
 # Kebab-case ASCII: lowercase letters / digits separated by single
@@ -132,7 +133,6 @@ def write_wisdom_file(
             f"wisdom logical_path {logical_path!r} resolves outside root "
             f"{root!s}"
         ) from exc
-    abs_path.parent.mkdir(parents=True, exist_ok=True)
     meta: dict[str, Any] = {"title": title}
     if status is not None:
         meta["status"] = status.value
@@ -145,6 +145,10 @@ def write_wisdom_file(
             if key in _RESERVED_FRONTMATTER_KEYS:
                 continue
             meta[key] = value
+    # Validate front-matter bounds and rendered YAML round-trip BEFORE
+    # touching disk so an over-budget or unsafe ``extras`` payload fails
+    # cleanly without clobbering an existing wisdom file or its active index.
+    validate_frontmatter_for_json(meta)
     # Construct the Post with body only, then assign metadata via the
     # dict. ``frontmatter.Post`` is ``(content, handler=None, **metadata)``
     # — using ``**meta`` to pass user-supplied keys would let
@@ -156,7 +160,10 @@ def write_wisdom_file(
     # parameter names regardless of which keys are in extras.
     post = frontmatter.Post(body.rstrip() + "\n")
     post.metadata.update(meta)
-    atomic_write_text(abs_path, frontmatter.dumps(post) + "\n")
+    rendered = frontmatter.dumps(post) + "\n"
+    load_frontmatter(rendered)
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(abs_path, rendered)
     return abs_path
 
 

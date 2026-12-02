@@ -22,8 +22,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-import frontmatter
-
+from ....yaml_safe import load_frontmatter
 from ..lint import LintKind
 from ..lint_fix import (
     FixerContext,
@@ -62,7 +61,7 @@ class MissingProvenanceFixer:
         # ``expected_hash`` stamp matches what the apply pass will
         # verify against, with no second disk read in between.
         file_bytes = abs_path.read_bytes()
-        post = frontmatter.loads(file_bytes.decode("utf-8"))
+        post = load_frontmatter(file_bytes.decode("utf-8"))
         # ``frontmatter_str_list`` is the shared malformed-shape guard
         # — symmetric with ``persist_knowledge`` and ``run_lint``. A
         # YAML scalar / dict / null collapses to ``[]`` rather than

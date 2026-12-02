@@ -20,6 +20,7 @@ import yaml
 
 from ... import prompts
 from ...providers.base import LLMProvider
+from ...yaml_safe import safe_load_yaml
 from .page import KnowledgePage, build_page, default_page_path, now_iso
 
 # Only attributed openers are page boundaries. Bare tags and inline-code
@@ -119,7 +120,7 @@ def _parse_one_page_block(
         body = inner.strip()
     else:
         try:
-            parsed_fm = yaml.safe_load(fm_match.group(1)) or {}
+            parsed_fm = safe_load_yaml(fm_match.group(1)) or {}
         except yaml.YAMLError as e:
             raise SynthesisError(f"invalid YAML front-matter from LLM: {e}") from e
         if not isinstance(parsed_fm, dict):

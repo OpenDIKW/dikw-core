@@ -12,6 +12,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .yaml_safe import YAMLSecurityError, validate_frontmatter_for_json
+
 
 class Layer(StrEnum):
     """Which DIKW layer a record belongs to."""
@@ -278,7 +280,9 @@ class PageReadResult(BaseModel):
     Values round-trip through pydantic + FastAPI's JSON encoder, so
     standard scalars (``str`` / ``int`` / ``float`` / ``bool`` /
     ``date`` / ``datetime``) and nested ``list``/``dict`` come through
-    cleanly. YAML scalars that decode to a non-JSON-safe Python type
+    cleanly within the front-matter nesting depth and serialized JSON byte
+    limits (YAML aliases, anchors, merge keys, and over-budget payloads
+    fail closed). YAML scalars that decode to a non-JSON-safe Python type
     (most plausibly ``bytes`` from ``!!binary``) will surface as a
     response-encoding error rather than be silently lossy-coerced —
     by design, the knowledge tree is the product and we don't mutate values
@@ -293,6 +297,14 @@ class PageReadResult(BaseModel):
     anchors: list[PageAnchor] = Field(default_factory=list)
     assets: list[PageAsset] = Field(default_factory=list)
     frontmatter: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("frontmatter")
+    @classmethod
+    def _validate_frontmatter_budget(cls, v: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return validate_frontmatter_for_json(v)
+        except YAMLSecurityError as e:
+            raise ValueError(str(e)) from e
 
 
 class LinkRecord(BaseModel):

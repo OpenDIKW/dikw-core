@@ -30,10 +30,9 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-import frontmatter
-
 from .api_path_safety import _assert_within
 from .schemas import AssetRef
+from .yaml_safe import YAMLSecurityError, load_frontmatter
 
 IssueKind = Literal[
     "frontmatter_error",
@@ -209,7 +208,9 @@ def find_outside_root_refs(
     ``project_root`` (or targets internal ``.dikw/`` metadata)."""
     text = path.read_text(encoding="utf-8", errors="replace")
     try:
-        body = frontmatter.loads(text).content
+        body = load_frontmatter(text).content
+    except YAMLSecurityError:
+        raise
     except Exception:
         body = text
     bad: list[str] = []
@@ -363,13 +364,13 @@ def inspect_markdown(
     # Layer 1: frontmatter parse.
     body: str
     try:
-        post = frontmatter.loads(text)
+        post = load_frontmatter(text)
         body = post.content
     except Exception as e:
-        # ``frontmatter.loads`` raises ``yaml.YAMLError`` for malformed
-        # YAML; any other exception in the wild gets the same treatment
-        # because the user-visible problem is the same: ingest can't
-        # parse this file.
+        # ``load_frontmatter`` raises ``yaml.YAMLError`` (including
+        # ``YAMLSecurityError`` for aliases/anchors/merge keys or
+        # over-budget front-matter); any other exception in the wild
+        # gets the same treatment because ingest can't parse this file.
         issues.append(
             InspectionIssue(
                 kind="frontmatter_error",

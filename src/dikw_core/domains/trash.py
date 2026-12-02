@@ -24,6 +24,7 @@ from pathlib import Path
 
 import frontmatter
 
+from ..yaml_safe import load_frontmatter
 from ._atomic import reserve_path
 
 
@@ -66,7 +67,7 @@ def move_to_trash(
     # (file vanished mid-delete) can't strand a reserved empty file in trash/.
     raw = src_abs.read_text(encoding="utf-8")
     try:
-        post = frontmatter.loads(raw)
+        post = load_frontmatter(raw, enforce_json_budget=False)
     except Exception:
         # Malformed frontmatter: keep the body intact, don't try to
         # parse-and-rewrite — drop the file as-is into trash. Better to

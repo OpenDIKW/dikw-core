@@ -123,6 +123,7 @@ src/dikw_core/
 ├── logging.py             init_logging() — DIKW_LOG_LEVEL + DIKW_LOG_FORMAT (text/json) + httpx/httpcore/urllib3 clamp
 ├── telemetry.py           OTel seam (optional [otel] extra) — accessors + dikw.*/gen_ai.* keys + span/metric helpers + entry-only SDK bootstrap; imports only opentelemetry+stdlib (never server). See docs/observability.md
 ├── md_inspect.py          standalone markdown preflight (frontmatter + image-ref extraction)
+├── yaml_safe.py           hardened YAML/front-matter loader (no aliases/anchors/merge keys) + JSON front-matter bounds
 └── cli.py                 top-level Typer app: version, init, serve, auth subgroup, client subgroup
                            (HTTP-bound commands live exclusively under `dikw client <verb>` — there
                            are no top-level short aliases)

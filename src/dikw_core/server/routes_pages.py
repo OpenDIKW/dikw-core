@@ -34,7 +34,8 @@ from ..schemas import (
     PageReadResult,
     ProvenanceDirection,
 )
-from .errors import NotFoundError
+from ..yaml_safe import YAMLSecurityError
+from .errors import NotFoundError, UnprocessableEntity
 from .runtime import ServerRuntime, get_runtime
 
 
@@ -104,6 +105,11 @@ def make_router(*, auth_dep: Any) -> APIRouter:
         except api.PageNotFound as e:
             raise NotFoundError(
                 f"page not found: {path!r}", code="page_not_found"
+            ) from e
+        except YAMLSecurityError as e:
+            raise UnprocessableEntity(
+                f"page front-matter rejected: {e}",
+                code="frontmatter_unsafe",
             ) from e
 
     return router
