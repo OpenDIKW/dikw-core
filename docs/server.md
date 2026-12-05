@@ -34,7 +34,22 @@ The server speaks JSON over HTTP under `/v1/`. Two route families:
 | **Streaming retrieve** | `POST /v1/retrieve` | NDJSON: `retrieve_started → retrieval_done → final`. **No LLM tokens stream from the server** — agents compose chunks with their own LLM. |
 | **Import** | `POST /v1/import` | multipart: tar.gz payload + packages-aware manifest JSON; commits straight into `<base>/sources/` |
 
-Every error follows one envelope:
+JSON request bodies have a 2 MiB wire limit, including chunked requests.
+The server returns HTTP 413 when the bytes received exceed that limit.
+Multipart import uses its own `DIKW_SERVER_MAX_IMPORT_BYTES` quota.
+
+`POST /v1/base/wisdom` accepts up to 1 MiB of UTF-8 text in `body`.
+`POST /v1/retrieve` accepts up to 4,096 Unicode characters in `q`.
+Exceeding either field limit returns HTTP 422 before a task or stream starts.
+
+Indexing splits long paragraphs at the chunker’s token budget (900 by
+default) or 16,384 characters, whichever comes first. Existing indexed
+chunks keep their original boundaries until the page is reindexed. To
+reindex an affected wisdom page, resubmit its body and metadata to
+`POST /v1/base/wisdom`. Include custom frontmatter fields in `extras`.
+Divide pages over the write limit into smaller pages first.
+
+Application errors use this envelope:
 
 ```json
 { "error": { "code": "not_found", "message": "...", "detail": {...} } }

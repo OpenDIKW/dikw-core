@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from dikw_core.domains.info.chunk import chunk_markdown
 
 
@@ -103,8 +105,8 @@ def test_heading_flush_does_not_emit_duplicate_sub_chunk() -> None:
 
     # Multi-paragraph strict sub-span suppression (carry "c" was already inside
     # the just-emitted "a b\n\nc" chunk and must not be re-emitted standalone):
-    chunks_subspan = chunk_markdown("a b\n\nc\n\n## d e f g", max_tokens=4, overlap_ratio=0.0)
-    assert [c.text for c in chunks_subspan] == ["a b\n\nc", "## d e f g"]
+    chunks_subspan = chunk_markdown("a b\n\nc\n\n## d e f", max_tokens=4, overlap_ratio=0.0)
+    assert [c.text for c in chunks_subspan] == ["a b\n\nc", "## d e f"]
 
     # Same hazard at the default overlap_ratio=0.15 when carry + heading > max_tokens:
     body = "alpha beta\n\n## " + " ".join(f"w{i}" for i in range(9))
@@ -113,3 +115,84 @@ def test_heading_flush_does_not_emit_duplicate_sub_chunk() -> None:
     assert chunks_default[0].text == "alpha beta"
     assert chunks_default[1].text.startswith("## ")
     assert chunks_default[1].end > chunks_default[0].end
+
+
+def test_single_paragraph_obeys_token_budget() -> None:
+    from dikw_core.domains.info.tokenize import count_tokens
+
+    for body in ("alpha beta gamma delta", "机器学习是一种方法"):
+        chunks = chunk_markdown(body, max_tokens=3)
+        assert all(count_tokens(c.text) <= 3 for c in chunks)
+        assert "".join("".join(c.text.split()) for c in chunks) == "".join(body.split())
+        assert all(c.text == body[c.start:c.end] for c in chunks)
+
+
+def test_chunk_character_budget_includes_words_and_separators(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dikw_core.domains.info import chunk
+
+    monkeypatch.setattr(chunk, "MAX_CHUNK_CHARS", 16)
+    for body in ("x" * 17, "a\n" + " " * 14 + "\nb", "a " + " " * 14 + "b"):
+        chunks = chunk_markdown(body, max_tokens=4)
+        assert all(len(c.text) <= 16 for c in chunks)
+        assert "".join("".join(c.text.split()) for c in chunks) == "".join(body.split())
+        assert all(c.text == body[c.start:c.end] for c in chunks)
+
+
+def test_split_paragraph_keeps_image_reference_whole() -> None:
+    ref = "![one two](figure.png)"
+    body = f"first second {ref} third fourth"
+    start = body.index(ref)
+    spans = [(start, start + len(ref))]
+    chunks = chunk_markdown(body, max_tokens=2, atomic_spans=spans)
+    assert any(ref in c.text for c in chunks)
+    assert all(len(c.text.split()) <= 2 for c in chunks)
+    with pytest.raises(ValueError, match="atomic span"):
+        chunk_markdown(body, max_tokens=1, atomic_spans=spans)
+
+
+def test_split_keeps_a_word_that_fits_at_end_of_paragraph() -> None:
+    chunks = chunk_markdown("a b elephant", max_tokens=2)
+    assert [word for chunk in chunks for word in chunk.text.split()] == ["a", "b", "elephant"]
+
+
+def test_split_keeps_nested_image_references() -> None:
+    from dikw_core.domains.data.backends.markdown import extract_image_refs
+
+    body = 'a b ![x](a "![[b]] c") tail words'
+    spans = [(r.start, r.end) for r in extract_image_refs(body)]
+    assert len(spans) == 2
+    chunks = chunk_markdown(body, max_tokens=3, atomic_spans=spans)
+    assert any('![x](a "![[b]] c")' in chunk.text for chunk in chunks)
+    assert all(len(chunk.text.split()) <= 3 for chunk in chunks)
+
+
+def test_token_split_preserves_internal_spacing() -> None:
+    body = "a b      c"
+    chunks = chunk_markdown(body, max_tokens=1)
+    assert "".join(c.text for c in chunks) == body
+
+
+def test_word_at_character_limit_stays_searchable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dikw_core.domains.info import chunk
+
+    monkeypatch.setattr(chunk, "MAX_CHUNK_CHARS", 8)
+    chunks = chunk_markdown("elephant a")
+    assert [word for c in chunks for word in c.text.split()] == ["elephant", "a"]
+    assert all(len(c.text) <= 8 for c in chunks)
+
+
+def test_split_at_cjk_token_boundary_keeps_neighboring_wikilink() -> None:
+    assert [c.text for c in chunk_markdown("中[[Example]]", max_tokens=1)] == [
+        "中", "[[Example]]",
+    ]
+
+
+def test_character_split_preserves_internal_whitespace_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dikw_core.domains.info import chunk
+
+    monkeypatch.setattr(chunk, "MAX_CHUNK_CHARS", 8)
+    body = "a" + " " * 16 + "b"
+    chunks = chunk_markdown(body, max_tokens=1, overlap_ratio=0)
+    assert "".join(c.text for c in chunks) == body
+    assert all(len(c.text) <= 8 for c in chunks)
+    assert all(body[c.start:c.end] == c.text for c in chunks)

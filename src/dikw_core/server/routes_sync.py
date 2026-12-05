@@ -25,6 +25,7 @@ from ..schemas import (
     StorageCounts,
 )
 from .errors import BadRequest, NotFoundError
+from .json_route import JsonRoute
 from .runtime import ServerRuntime, get_runtime
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ class DocSearchRequest(BaseModel):
 
 
 def make_router(*, auth_dep: Any) -> APIRouter:
-    router = APIRouter(prefix="/v1", dependencies=[Depends(auth_dep)])
+    router = APIRouter(prefix="/v1", dependencies=[Depends(auth_dep)], route_class=JsonRoute)
 
     # ---- meta ---------------------------------------------------------
 

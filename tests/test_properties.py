@@ -29,13 +29,14 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from dikw_core.domains.data.path_norm import doc_id_for, normalize_path
-from dikw_core.domains.info.chunk import chunk_markdown
+from dikw_core.domains.info.chunk import MAX_CHUNK_CHARS, chunk_markdown
 from dikw_core.domains.info.search import (
     apply_source_diversity_penalty,
     comb_mnz_fusion,
     comb_sum_fusion,
     reciprocal_rank_fusion,
 )
+from dikw_core.domains.info.tokenize import count_tokens
 from dikw_core.domains.knowledge.links import (
     ParsedLink,
     build_title_indexes,
@@ -238,6 +239,8 @@ def test_chunk_markdown_offsets_monotonicity_and_coverage(
     assert chunks, "non-empty markdown body must produce at least one chunk"
 
     for i, c in enumerate(chunks):
+        assert len(c.text) <= MAX_CHUNK_CHARS
+        assert count_tokens(c.text, tokenizer=cjk_tokenizer) <= max_tokens  # type: ignore[arg-type]
         assert c.seq == i
         assert 0 <= c.start < c.end <= len(body)
         assert c.text == body[c.start : c.end]
@@ -248,13 +251,16 @@ def test_chunk_markdown_offsets_monotonicity_and_coverage(
             assert c.start >= prev.start
             assert c.end > prev.end
 
-    # Every non-empty paragraph must appear wholly inside at least one chunk.
+    # A paragraph that fits stays whole. Every character of a split paragraph survives.
     offset = 0
     for para in paras:
         p_start = body.index(para, offset)
         p_end = p_start + len(para)
         offset = p_end
-        assert any(c.start <= p_start and p_end <= c.end for c in chunks)
+        if count_tokens(para, tokenizer=cjk_tokenizer) <= max_tokens:  # type: ignore[arg-type]
+            assert any(c.start <= p_start and p_end <= c.end for c in chunks)
+        else:
+            assert all(any(c.start <= i < c.end for c in chunks) for i in range(p_start, p_end))
 
 
 @_PROP_SETTINGS

@@ -803,6 +803,9 @@ class WisdomPersistResult(BaseModel):
     resolved_title: str
 
 
+MAX_WISDOM_BODY_BYTES = 1024 * 1024
+
+
 class WisdomWriteSubmit(BaseModel):
     """Body for ``POST /v1/base/wisdom`` and the engine ``write_wisdom_page``.
 
@@ -822,7 +825,7 @@ class WisdomWriteSubmit(BaseModel):
     # page's content on upsert without any retrieval-visible result.
     # Reject at the Pydantic boundary so HTTP callers see a 422 instead
     # of a "succeeded with chunks=0" page.
-    body: str = Field(min_length=1)
+    body: str = Field(min_length=1, max_length=MAX_WISDOM_BODY_BYTES)
     author: str | None = None
     status: WisdomStatus | None = None
     tags: list[str] | None = None
@@ -852,7 +855,9 @@ class WisdomWriteSubmit(BaseModel):
 
     @field_validator("body")
     @classmethod
-    def _check_body_not_blank(cls, v: str) -> str:
+    def _check_body(cls, v: str) -> str:
+        if len(v.encode("utf-8")) > MAX_WISDOM_BODY_BYTES:
+            raise ValueError(f"body exceeds {MAX_WISDOM_BODY_BYTES} UTF-8 bytes")
         if not v.strip():
             raise ValueError(
                 "body must contain at least one non-whitespace character; "
