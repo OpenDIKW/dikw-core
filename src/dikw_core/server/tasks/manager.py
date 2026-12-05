@@ -23,15 +23,18 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import time
 import traceback
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from ...progress import CancelToken, ProgressReporter
 from ...telemetry import capture_otel_context, record_task_duration, task_span
 from .._time import isoformat_utc_ms as _isoformat
+from ..errors import ApiError
 from .store import TaskRow, TaskStatus, TaskStore
 
 logger = logging.getLogger(__name__)
@@ -120,12 +123,36 @@ class TaskBusReporter:
             await self._on_event()
 
 
+@dataclass
+class _InFlightTask:
+    """One admission slot, held from the initial row write through runner cleanup."""
+
+    op: str
+    task: asyncio.Task[None]
+    token: CancelToken
+    persisted: asyncio.Future[None]
+    cancel_requested: bool = False
+
+    def cancel(self) -> None:
+        if self.cancel_requested:
+            return
+        self.cancel_requested = True
+        self.token.cancel()
+        # Let an outstanding insert finish so the runner can record CANCELLED.
+        if self.persisted.done() and not self.persisted.cancelled():
+            self.task.cancel()
+
+
 class TaskManager:
     """Submit, query, and cancel async tasks."""
 
     def __init__(self, *, store: TaskStore) -> None:
         self._store = store
-        self._running: dict[str, tuple[asyncio.Task[Any], CancelToken]] = {}
+        self._running: dict[str, _InFlightTask] = {}
+        try:
+            self._max_inflight = max(1, int(os.environ["DIKW_SERVER_MAX_INFLIGHT_TASKS"]))
+        except (KeyError, ValueError):
+            self._max_inflight = 4
         # Per-task ``asyncio.Condition`` indexed by task_id. Eagerly
         # created on submit so the long-poll ``/events`` handler can
         # always call ``condition_for(task_id)`` without checking for
@@ -199,13 +226,12 @@ class TaskManager:
         picked up by the next ``restart_cleanup`` and marked failed.
         """
         async with self._lock:
-            entries = list(self._running.items())
-        for _task_id, (asyncio_task, token) in entries:
-            token.cancel()
-            asyncio_task.cancel()
+            entries = list(self._running.values())
+        for entry in entries:
+            entry.cancel()
         if entries:
             await asyncio.wait(
-                [t for _, (t, _tok) in entries],
+                [entry.task for entry in entries],
                 timeout=timeout,
             )
 
@@ -238,12 +264,6 @@ class TaskManager:
             created_at=now,
             params_digest=_params_digest(params),
         )
-        await self._store.create(row)
-        # Eagerly create the per-task Condition so any handler that
-        # learned of this task_id via the submit response can park on
-        # it without racing the runner's first event.
-        self._conditions[task_id] = asyncio.Condition()
-
         token = CancelToken()
 
         # Capture the live request span context HERE (submit runs inside the
@@ -260,6 +280,10 @@ class TaskManager:
             token=token,
             on_event=_notify,
         )
+
+        # The row write can outlive a cancelled request. Start engine work
+        # only once submit has received the persisted row and can return it.
+        handoff = asyncio.Event()
 
         async def _run() -> None:
             # Always update the task row to its terminal status BEFORE
@@ -289,6 +313,8 @@ class TaskManager:
                 op, task_id=task_id, link=parent_ctx, base_id=base_id
             ) as tspan:
                 try:
+                    await handoff.wait()
+                    token.raise_if_cancelled()
                     started_at = _isoformat()
                     await self._store.update_status(
                         task_id, TaskStatus.RUNNING, started_at=started_at
@@ -364,13 +390,46 @@ class TaskManager:
                     # that polled in that window must wake on the final
                     # notify here so the terminal status surfaces.
                     await self._notify_task(task_id)
-                    async with self._lock:
-                        self._running.pop(task_id, None)
 
-        asyncio_task = asyncio.create_task(_run(), name=f"dikw-task-{task_id}")
+        persisted: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def _persist_and_run() -> None:
+            try:
+                try:
+                    await self._store.create(row)
+                except (Exception, asyncio.CancelledError) as exc:
+                    if not persisted.cancelled():
+                        persisted.set_exception(exc)
+                    return
+                self.condition_for(task_id)
+                if not persisted.cancelled():
+                    persisted.set_result(None)
+                await _run()
+            finally:
+                async with self._lock:
+                    self._running.pop(task_id, None)
+
         async with self._lock:
-            self._running[task_id] = (asyncio_task, token)
-        return row
+            # Check and register on the same event-loop turn, before store I/O.
+            if len(self._running) >= self._max_inflight:
+                raise ApiError(
+                    "Server task limit reached", code="task_limit_reached", status_code=429
+                )
+            if op == "eval" and any(entry.op == op for entry in self._running.values()):
+                raise ApiError(
+                    "An eval task is already in flight", code="task_limit_reached", status_code=429
+                )
+            task = asyncio.create_task(_persist_and_run(), name=f"dikw-task-{task_id}")
+            entry = _InFlightTask(op, task, token, persisted)
+            self._running[task_id] = entry
+        try:
+            await persisted
+            return row
+        except asyncio.CancelledError:
+            entry.cancel()
+            raise
+        finally:
+            handoff.set()
 
     async def cancel(self, task_id: str) -> bool:
         """Request cooperative cancellation. Returns True if we found a
@@ -381,9 +440,7 @@ class TaskManager:
         if entry is None:
             # Already terminal — store has the final state, nothing to do.
             return False
-        asyncio_task, token = entry
-        token.cancel()
-        asyncio_task.cancel()
+        entry.cancel()
         return True
 
     def is_running(self, task_id: str) -> bool:
