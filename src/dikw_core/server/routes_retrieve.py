@@ -31,10 +31,11 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .. import api
 from .errors import ApiError
+from .json_route import JsonRoute
 from .ndjson import (
     HEARTBEAT_INTERVAL,
     StreamReporterBase,
@@ -48,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 
 class RetrieveRequest(BaseModel):
-    q: str
+    q: str = Field(max_length=4096)
     limit: int = 5
 
 
@@ -71,7 +72,7 @@ class _RetrieveStreamReporter(StreamReporterBase):
 
 
 def make_router(*, auth_dep: Any) -> APIRouter:
-    router = APIRouter(prefix="/v1", dependencies=[Depends(auth_dep)])
+    router = APIRouter(prefix="/v1", dependencies=[Depends(auth_dep)], route_class=JsonRoute)
 
     @router.post("/retrieve")
     async def post_retrieve(

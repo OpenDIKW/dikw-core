@@ -33,6 +33,7 @@ from ..schemas import WisdomWriteSubmit
 from .delete_op import make_delete_runner
 from .errors import BadRequest, NotFoundError
 from .ingest_op import make_ingest_runner
+from .json_route import JsonRoute
 from .lint_op import make_lint_apply_runner, make_lint_propose_runner
 from .runtime import ServerRuntime, get_runtime
 from .synth_op import _resolve_judge_sample, make_eval_runner, make_synth_runner
@@ -316,7 +317,7 @@ class EventsPage(BaseModel):
 
 
 def make_router(*, auth_dep: Any) -> APIRouter:
-    router = APIRouter(prefix="/v1", dependencies=[Depends(auth_dep)])
+    router = APIRouter(prefix="/v1", dependencies=[Depends(auth_dep)], route_class=JsonRoute)
 
     @router.post("/ingest", response_model=TaskHandle)
     async def submit_ingest(

@@ -10,26 +10,25 @@ Strategy (inspired by ``qmd/src/store.ts:257-310`` and
   which matches retrieval intuition.
 * Carry the tail of the previous chunk into the next as a paragraph-level
   overlap (~``overlap_ratio`` of ``max_tokens``). Overlap is by paragraph,
-  not by word, so character offsets stay exact and no paragraph is split
-  mid-sentence.
+  with exact character offsets. Oversized paragraphs split into smaller spans.
 
 Token counting goes through ``info/tokenize.count_tokens`` so CJK
 paragraphs (which contain no whitespace) get jieba-segmented before the
 budget comparison. ASCII bodies fall through to ``len(text.split())``.
 ``cjk_tokenizer`` plumbs through ``RetrievalConfig.cjk_tokenizer`` so
-existing wikis configured with ``"none"`` keep their original chunk
-boundaries (and cached embeddings) instead of silently re-chunking.
+wikis configured with ``"none"`` keep whitespace-only token counting.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from bisect import bisect_left
+from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
 from pydantic import BaseModel
 
-from .tokenize import CjkTokenizer, count_tokens
+from .tokenize import CJK_CHAR_CLASS, CjkTokenizer, count_tokens
 
 _HEADING = re.compile(r"^\s{0,3}#{1,6}\s")
 _PARA_SEP = re.compile(r"\n\s*\n")
@@ -37,7 +36,15 @@ _PARA_SEP = re.compile(r"\n\s*\n")
 # Bump whenever ``chunk_markdown`` changes emitted chunk boundaries so eval
 # snapshot caches (``eval/runner._corpus_cache_key``) rebuild instead of
 # silently reusing pre-fix indexes.
-CHUNKER_VERSION = 2
+CHUNKER_VERSION = 3
+
+# A whitespace-free string counts as one token. Bound its retrieval payload too.
+MAX_CHUNK_CHARS = 16 * 1024
+# count_tokens treats CJK runs separately from adjacent ASCII.
+_WORD_BOUNDARY = re.compile(
+    rf"(?<=\s)(?=\S)|(?<=[{CJK_CHAR_CLASS}])(?=[^{CJK_CHAR_CLASS}\s])"
+    rf"|(?<=[^{CJK_CHAR_CLASS}\s])(?=[{CJK_CHAR_CLASS}])"
+)
 
 
 class MarkdownChunk(BaseModel):
@@ -55,7 +62,60 @@ class _Para(NamedTuple):
     tokens: int
 
 
-def _paragraph_spans(text: str, *, cjk_tokenizer: CjkTokenizer) -> list[_Para]:
+def _split_point(text: str, start: int, end: int) -> int:
+    if end - start > MAX_CHUNK_CHARS:
+        # Fill the character window. A word ending exactly at its edge fits.
+        target = start + MAX_CHUNK_CHARS
+        if text[target - 1].isspace() or text[target].isspace():
+            return target
+    else:
+        # Only the token budget overflowed. Bisect, keeping whole words
+        # and their intervening Markdown whitespace whenever possible.
+        target = (start + end) // 2
+        word = _WORD_BOUNDARY.search(text, target, end)
+        if word is not None:
+            return word.start()
+
+    cut = target
+    for word in _WORD_BOUNDARY.finditer(text, start + 1, target):
+        cut = word.start()
+    return cut
+
+
+def _bounded_spans(
+    text: str, start: int, end: int, *, max_tokens: int, cjk_tokenizer: CjkTokenizer,
+    atomic_spans: Sequence[tuple[int, int]],
+) -> Iterator[_Para]:
+    """Split oversized paragraphs, preserving source offsets and image references."""
+    pending = [(start, end)]
+    while pending:
+        start, end = pending.pop()
+        if end - start <= MAX_CHUNK_CHARS:
+            tokens = count_tokens(text[start:end], tokenizer=cjk_tokenizer)
+            if tokens <= max_tokens:
+                # The paragraph is nonblank. An interior slice can consist
+                # entirely of significant Markdown whitespace.
+                yield _Para(start, end, tokens)
+                continue
+
+        cut = _split_point(text, start, end)
+        index = bisect_left(atomic_spans, (cut,)) - 1
+        if index >= 0:
+            left, right = atomic_spans[index]
+            if left < cut < right:
+                if left > start:
+                    cut = left
+                elif right < end:
+                    cut = right
+                else:
+                    raise ValueError(f"atomic span [{left}:{right}] exceeds the chunk budget")
+        pending.extend(((cut, end), (start, cut)))
+
+
+def _paragraph_spans(
+    text: str, *, max_tokens: int, cjk_tokenizer: CjkTokenizer,
+    atomic_spans: Sequence[tuple[int, int]],
+) -> list[_Para]:
     """Return (start, end, tokens) for each paragraph, preserving char offsets."""
     spans: list[_Para] = []
     if not text.strip():
@@ -81,10 +141,10 @@ def _paragraph_spans(text: str, *, cjk_tokenizer: CjkTokenizer) -> list[_Para]:
         stripped_end = end - (len(para_text) - len(para_text.rstrip()))
         if stripped_end <= start:
             continue
-        tokens = count_tokens(para_text, tokenizer=cjk_tokenizer)
-        if tokens == 0:
-            continue
-        spans.append(_Para(start, stripped_end, tokens))
+        spans.extend(_bounded_spans(
+            text, start, stripped_end, max_tokens=max_tokens,
+            cjk_tokenizer=cjk_tokenizer, atomic_spans=atomic_spans,
+        ))
     return spans
 
 
@@ -96,15 +156,11 @@ def chunk_markdown(
     atomic_spans: Sequence[tuple[int, int]] = (),
     cjk_tokenizer: CjkTokenizer = "jieba",
 ) -> list[MarkdownChunk]:
-    """Chunk ``body`` into (mostly) ``max_tokens``-sized paragraph-aligned windows.
+    """Chunk ``body`` within both the token and character budgets.
 
-    ``atomic_spans`` declares ``(start, end)`` byte ranges that must NOT be
+    ``atomic_spans`` declares ``(start, end)`` character ranges that must NOT be
     split across chunk boundaries — typically the spans of image references
-    (``![…](…)`` / ``![[…]]``) returned by ``extract_image_refs``. The v1
-    paragraph-aligned chunker honors this naturally for any single-line
-    reference; the explicit parameter (a) documents the guarantee on the
-    API surface and (b) hard-fails (rather than silently corrupting) if a
-    pathological input would split a span. Each span must lie fully within
+    (``![…](…)`` / ``![[…]]``) returned by ``extract_image_refs``. Each span must lie fully within
     at least one chunk; an unsatisfiable span raises ``ValueError``.
     """
     if not body:
@@ -114,7 +170,19 @@ def chunk_markdown(
     if not 0.0 <= overlap_ratio < 1.0:
         raise ValueError("overlap_ratio must be in [0, 1)")
 
-    paras = _paragraph_spans(body, cjk_tokenizer=cjk_tokenizer)
+    # Markdown image titles can themselves contain Obsidian image references.
+    # Index the union so looking up a cut also protects the enclosing reference.
+    protected: list[tuple[int, int]] = []
+    for start, end in sorted(atomic_spans):
+        if protected and start < protected[-1][1]:
+            protected[-1] = (protected[-1][0], max(end, protected[-1][1]))
+        else:
+            protected.append((start, end))
+
+    paras = _paragraph_spans(
+        body, max_tokens=max_tokens, cjk_tokenizer=cjk_tokenizer,
+        atomic_spans=protected,
+    )
     if not paras:
         return []
 
@@ -122,6 +190,15 @@ def chunk_markdown(
     chunks: list[MarkdownChunk] = []
     current: list[_Para] = []
     current_tokens = 0
+
+    def _fits(p: _Para) -> bool:
+        # Adjacent spans are fragments of a split paragraph. Keep their boundary:
+        # retokenizing joined CJK fragments can change the token count.
+        return (
+            current_tokens + p.tokens <= max_tokens
+            and p.end - current[0].start <= MAX_CHUNK_CHARS
+            and current[-1].end != p.start
+        )
 
     def _is_heading(p: _Para) -> bool:
         return bool(_HEADING.match(body[p.start : p.end]))
@@ -170,7 +247,7 @@ def chunk_markdown(
             flushed_for_heading = True
 
         # 2) Close the current chunk if adding this paragraph would blow the budget.
-        if current and current_tokens + p.tokens > max_tokens:
+        if current and not _fits(p):
             if flushed_for_heading:
                 # ``current`` holds only tail overlap carried from the chunk just
                 # emitted at step 1; flushing again would re-emit an already-
@@ -181,9 +258,8 @@ def chunk_markdown(
                 carry = _flush_and_overlap()
                 current = list(carry)
                 current_tokens = sum(c.tokens for c in current)
-                # Guard against an endless loop: if the carry itself already overflows
-                # (shouldn't happen because of the overlap cap) discard it.
-                if current_tokens + p.tokens > max_tokens and current:
+                # Drop overlap if the next span needs the space.
+                if current and not _fits(p):
                     current = []
                     current_tokens = 0
 
@@ -220,10 +296,11 @@ def _verify_atomic_spans(
     if not atomic_spans:
         return
     for s_start, s_end in atomic_spans:
-        if not any(c.start <= s_start and s_end <= c.end for c in chunks):
-            preview = body[s_start:s_end][:80]
+        # Chunk starts and ends are monotonic, including under overlap.
+        index = bisect_left(chunks, s_end, key=lambda chunk: chunk.end)
+        if index == len(chunks) or chunks[index].start > s_start:
+            preview = body[s_start:min(s_end, s_start + 80)]
             raise ValueError(
                 f"atomic span [{s_start}:{s_end}] = {preview!r} would be "
-                f"split across chunk boundaries; chunks here are "
-                f"{[(c.start, c.end) for c in chunks]}"
+                "split across chunk boundaries"
             )

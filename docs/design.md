@@ -691,11 +691,11 @@ regardless of file moves. A pure `info/render.py::render_chunk` helper
 produces a self-contained Markdown rendering with `stored_path`
 substituted into the original positions on demand (Layer 3).
 
-**Span-aware chunking.** The paragraph-aligned chunker takes an
-`atomic_spans` parameter and hard-fails (rather than silently splitting)
-if any image reference would cross a chunk boundary. For valid
-single-line markdown image syntax this is a no-op; the explicit
-post-condition catches pathological inputs and future chunker variants.
+**Span-aware chunking.** Paragraphs that fit the token and character
+budgets stay whole. Within oversized paragraphs the chunker splits at
+source character offsets. Image references supplied through `atomic_spans`
+must fit intact in a chunk. An indivisible reference that exceeds a budget
+raises an error.
 
 **Native multimodal embedding.** v1 introduces a
 `MultimodalEmbeddingProvider` Protocol (text + image inputs → shared

@@ -7,6 +7,16 @@ regression from a re-run variance.
 Newest first. `dikw client eval` thresholds in each dataset's `dataset.yaml`
 are calibrated ~2-3 % below the most recent canonical-mode run.
 
+## 2026-12-05 — bounded retrieval chunks
+
+Compared `08110f16` with chunker version 3 using the packaged Markdown
+corpora. All 21 chunks from the three `mvp` documents and all 12 chunks
+from the six `wiki-mini-mm` documents had identical text and offsets.
+
+On `mvp`, `run_eval(mode="all", cache_mode="off")` with `FakeEmbeddings`
+returned the same scores on both revisions. For BM25, vector and hybrid,
+hit@3, hit@10, MRR, nDCG@10 and recall@100 were all 1.0000.
+
 ## 2026-11-21 — retrieval/chunk edge-case fixes (`comb_mnz_fusion` zero-weight, `chunk_markdown` heading flush)
 
 **Changes under test:**
