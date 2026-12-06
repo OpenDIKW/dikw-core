@@ -123,6 +123,19 @@ idempotently, and keeps adapters open until shutdown. SIGTERM triggers
 a graceful drain (FastAPI lifespan teardown closes adapters before the
 socket).
 
+### Task admission limits
+
+Each server process accepts up to **4 unfinished tasks** across all task submission
+routes. Tasks count from admission through completion, including time spent writing
+the task row or waiting for the base write lock. Set `DIKW_SERVER_MAX_INFLIGHT_TASKS`
+to a positive integer before starting the server to change the total. Values below
+1 select 1. An unset or non-integer value selects the default.
+
+One of those slots can run an eval at a time. When the total is full or an eval is
+already in flight and another eval arrives, the server returns HTTP 429 with
+`error.code` set to `task_limit_reached`. The rejected submission creates no task
+row and starts no runner. Retry after an active task finishes.
+
 ### Server-restart semantics for in-flight tasks
 
 When the server restarts mid-task (e.g., systemd restart, OOM kill,

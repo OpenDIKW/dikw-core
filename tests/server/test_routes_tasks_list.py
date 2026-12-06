@@ -139,19 +139,13 @@ async def test_list_cursor_round_trips(
 
 @pytest.mark.asyncio
 async def test_list_cursor_handles_same_timestamp_ties(
-    server_client: httpx.AsyncClient,
+    server_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Submitting bursts without a sleep can collide at millisecond
-    resolution. The keyset must still walk every row exactly once
-    using ``task_id`` as the tie-breaker."""
-    # Submit 6 tasks back-to-back without the per-iter sleep in
-    # ``_submit_n_echo_terminal`` so several land in the same ms.
-    ids: list[str] = []
-    for _ in range(6):
-        tid = await _submit_echo(server_client)
-        ids.append(tid)
-    for tid in ids:
-        await _wait_terminal(server_client, tid)
+    """Rows created in the same millisecond use task_id as the tie-breaker."""
+    monkeypatch.setattr(
+        "dikw_core.server.tasks.manager._isoformat", lambda: "2026-01-01T00:00:00.000Z"
+    )
+    ids = await _submit_n_echo_terminal(server_client, 6)
 
     pages: list[dict[str, object]] = []
     cursor: str | None = None
