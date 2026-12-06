@@ -27,7 +27,8 @@ import os
 import time
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -149,6 +150,7 @@ class TaskManager:
     def __init__(self, *, store: TaskStore) -> None:
         self._store = store
         self._running: dict[str, _InFlightTask] = {}
+        self._inline_slots: dict[str, str] = {}
         try:
             self._max_inflight = max(1, int(os.environ["DIKW_SERVER_MAX_INFLIGHT_TASKS"]))
         except (KeyError, ValueError):
@@ -236,6 +238,41 @@ class TaskManager:
             )
 
     # ---- submit / cancel / query ---------------------------------------
+
+    def _inflight_count(self) -> int:
+        return len(self._running) + len(self._inline_slots)
+
+    async def acquire_slot(self, *, op: str) -> Callable[[], None]:
+        """Reserve one shared in-flight admission slot for a non-task route.
+
+        Shares the ``DIKW_SERVER_MAX_INFLIGHT_TASKS`` budget with background
+        tasks so synchronous and streaming provider routes cannot bypass task
+        admission. Returns an idempotent synchronous release callback safe to
+        invoke from ``finally`` blocks or ``asyncio.Task.add_done_callback``.
+        """
+        slot_id = str(uuid.uuid4())
+        async with self._lock:
+            if self._inflight_count() >= self._max_inflight:
+                raise ApiError(
+                    "Server task limit reached",
+                    code="task_limit_reached",
+                    status_code=429,
+                )
+            self._inline_slots[slot_id] = op
+
+        def _release() -> None:
+            self._inline_slots.pop(slot_id, None)
+
+        return _release
+
+    @asynccontextmanager
+    async def inflight_slot(self, *, op: str) -> AsyncIterator[None]:
+        """Hold one shared in-flight admission slot for the enclosed block."""
+        release = await self.acquire_slot(op=op)
+        try:
+            yield
+        finally:
+            release()
 
     async def submit(
         self,
@@ -411,7 +448,7 @@ class TaskManager:
 
         async with self._lock:
             # Check and register on the same event-loop turn, before store I/O.
-            if len(self._running) >= self._max_inflight:
+            if self._inflight_count() >= self._max_inflight:
                 raise ApiError(
                     "Server task limit reached", code="task_limit_reached", status_code=429
                 )

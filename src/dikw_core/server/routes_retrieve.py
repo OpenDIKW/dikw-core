@@ -96,73 +96,97 @@ def make_router(*, auth_dep: Any) -> APIRouter:
                 status_code=400,
             )
 
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        reporter = _RetrieveStreamReporter(queue)
+        release_slot = await rt.manager.acquire_slot(op="retrieve")
+        try:
+            queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+            reporter = _RetrieveStreamReporter(queue)
 
-        async def _run() -> None:
-            try:
-                result = await api.retrieve(
-                    body.q, rt.root, limit=body.limit, reporter=reporter
-                )
-                await queue.put(
-                    {
-                        "type": "final",
-                        "ts": isoformat_now(),
-                        "status": "succeeded",
-                        "result": result.model_dump(mode="json"),
-                    }
-                )
-            except asyncio.CancelledError:
-                await queue.put(
-                    {
-                        "type": "final",
-                        "ts": isoformat_now(),
-                        "status": "cancelled",
-                    }
-                )
-                raise
-            except ApiError as e:
-                await queue.put(
-                    {
-                        "type": "final",
-                        "ts": isoformat_now(),
-                        "status": "failed",
-                        "error": {
-                            "code": e.code,
-                            "message": e.message,
-                            **({"detail": e.detail} if e.detail else {}),
-                        },
-                    }
-                )
-            except Exception as e:
-                logger.exception("retrieve stream worker failed")
-                await queue.put(
-                    {
-                        "type": "final",
-                        "ts": isoformat_now(),
-                        "status": "failed",
-                        "error": {
-                            "code": "engine_error",
-                            "message": f"{type(e).__name__}: {e}",
-                        },
-                    }
-                )
-            finally:
-                # Sentinel — tells the response generator to stop pulling.
-                await queue.put(None)
+            async def _run() -> None:
+                try:
+                    result = await api.retrieve(
+                        body.q, rt.root, limit=body.limit, reporter=reporter
+                    )
+                    await queue.put(
+                        {
+                            "type": "final",
+                            "ts": isoformat_now(),
+                            "status": "succeeded",
+                            "result": result.model_dump(mode="json"),
+                        }
+                    )
+                except asyncio.CancelledError:
+                    await queue.put(
+                        {
+                            "type": "final",
+                            "ts": isoformat_now(),
+                            "status": "cancelled",
+                        }
+                    )
+                    raise
+                except ApiError as e:
+                    await queue.put(
+                        {
+                            "type": "final",
+                            "ts": isoformat_now(),
+                            "status": "failed",
+                            "error": {
+                                "code": e.code,
+                                "message": e.message,
+                                **({"detail": e.detail} if e.detail else {}),
+                            },
+                        }
+                    )
+                except Exception as e:
+                    logger.exception("retrieve stream worker failed")
+                    await queue.put(
+                        {
+                            "type": "final",
+                            "ts": isoformat_now(),
+                            "status": "failed",
+                            "error": {
+                                "code": "engine_error",
+                                "message": f"{type(e).__name__}: {e}",
+                            },
+                        }
+                    )
+                finally:
+                    # Release before signalling end-of-stream so a client retrying
+                    # immediately after the stream closes never races the done callback.
+                    release_slot()
+                    # Sentinel — tells the response generator to stop pulling.
+                    await queue.put(None)
 
-        worker = asyncio.create_task(_run())
+            worker = asyncio.create_task(_run())
+            worker.add_done_callback(lambda _task: release_slot())
+        except BaseException:
+            release_slot()
+            raise
+
+        async def _teardown_worker() -> None:
+            # Client disconnect or ASGI abort: ask the engine to bail and wait.
+            if not worker.done():
+                reporter.cancel_token().cancel()
+                worker.cancel()
+            # Surface worker failures by awaiting; suppress both
+            # CancelledError (disconnect path) and any worker
+            # exception — worker errors already landed as
+            # ``final{failed}`` in the stream, so re-raising here
+            # would replace the streamed body with a 500.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await worker
+            if worker.done():
+                release_slot()
 
         async def _gen() -> AsyncIterator[bytes]:
-            yield serialise_event(
-                {
-                    "type": "retrieve_started",
-                    "ts": isoformat_now(),
-                    "q": body.q,
-                    "limit": body.limit,
-                }
-            )
             try:
+                yield serialise_event(
+                    {
+                        "type": "retrieve_started",
+                        "ts": isoformat_now(),
+                        "q": body.q,
+                        "limit": body.limit,
+                    }
+                )
                 # Heartbeat-or-event loop: retrieve is typically fast
                 # (sub-second) but a slow embedding endpoint or a large
                 # multimodal asset table can stretch the wire silent
@@ -183,19 +207,9 @@ def make_router(*, auth_dep: Any) -> APIRouter:
                         break
                     yield serialise_event(event)
             finally:
-                # Client disconnect: ask the engine to bail and wait.
-                if not worker.done():
-                    reporter.cancel_token().cancel()
-                    worker.cancel()
-                # Surface worker failures by awaiting; suppress both
-                # CancelledError (disconnect path) and any worker
-                # exception — worker errors already landed as
-                # ``final{failed}`` in the stream, so re-raising here
-                # would replace the streamed body with a 500.
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await worker
+                await _teardown_worker()
 
-        return stream_response(_gen())
+        return stream_response(_gen(), on_teardown=_teardown_worker)
 
     return router
 

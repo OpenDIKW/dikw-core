@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from dikw_core.server import routes_tasks
+from dikw_core import api as api_module
+from dikw_core.domains.info.search import HybridSearcher
+from dikw_core.schemas import RetrieveResult
+from dikw_core.server import routes_sync, routes_tasks
 from dikw_core.server.errors import ApiError
 from dikw_core.server.runtime import ServerRuntime
 from dikw_core.server.tasks import SqliteTaskStore, TaskManager, TaskRow, TaskStatus
 
+from ..fakes import FakeEmbeddings
 from .conftest import wait_event_tape_final
 
 
@@ -178,3 +183,387 @@ async def test_cancel_before_submit_returns_does_not_start_runner(
     [row] = await store.list_tasks()
     assert row.status == TaskStatus.CANCELLED
     runner.assert_not_awaited()
+
+
+async def test_check_shares_inflight_limit_with_tasks(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    both_entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow_check(
+        _root: Any, *, llm_only: bool = False, embed_only: bool = False
+    ) -> api_module.CheckReport:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            both_entered.set()
+        await release.wait()
+        return api_module.CheckReport(
+            llm=None if embed_only else api_module.ProbeResult(ok=True, target="stub", detail="0ms"),
+            embed=None if llm_only else api_module.ProbeResult(ok=True, target="stub", detail="0ms"),
+            prompts=[],
+        )
+
+    synth_runner = AsyncMock(return_value={})
+    monkeypatch.setattr(api_module, "check_providers", slow_check)
+    monkeypatch.setattr(routes_tasks, "make_synth_runner", lambda **kw: synth_runner)
+
+    req1 = asyncio.create_task(server_client.post("/v1/check", json={"llm_only": True}))
+    req2 = asyncio.create_task(server_client.post("/v1/check", json={"embed_only": True}))
+    try:
+        async with asyncio.timeout(5):
+            await both_entered.wait()
+            overflow_check = await server_client.post("/v1/check", json={"llm_only": True})
+            assert overflow_check.status_code == 429
+            assert overflow_check.json()["error"]["code"] == "task_limit_reached"
+
+            overflow_task = await server_client.post("/v1/synth", json={})
+            assert overflow_task.status_code == 429
+            assert overflow_task.json()["error"]["code"] == "task_limit_reached"
+
+            overflow_search = await server_client.post(
+                "/v1/doc/search", json={"q": "hello", "mode": "bm25"}
+            )
+            assert overflow_search.status_code == 429
+            assert overflow_search.json()["error"]["code"] == "task_limit_reached"
+
+            overflow_retrieve = await server_client.post(
+                "/v1/retrieve", json={"q": "hello", "limit": 3}
+            )
+            assert overflow_retrieve.status_code == 429
+            assert overflow_retrieve.json()["error"]["code"] == "task_limit_reached"
+
+            assert calls == 2
+            synth_runner.assert_not_awaited()
+            assert (await server_client.get("/v1/tasks")).json()["tasks"] == []
+    finally:
+        release.set()
+
+    resp1, resp2 = await asyncio.gather(req1, req2)
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+
+    # Slots are freed after completion; another check succeeds.
+    after = await server_client.post("/v1/check", json={"llm_only": True})
+    assert after.status_code == 200
+    assert calls == 3
+
+    # Exception inside check_providers must also release its slot (cap=2, so 3 calls prove no leak).
+    async def broken_check(
+        _root: Any, *, llm_only: bool = False, embed_only: bool = False
+    ) -> api_module.CheckReport:
+        raise ApiError("provider down", code="provider_error", status_code=502)
+
+    monkeypatch.setattr(api_module, "check_providers", broken_check)
+    for _ in range(3):
+        err_resp = await server_client.post("/v1/check", json={"llm_only": True})
+        assert err_resp.status_code == 502
+        assert err_resp.json()["error"]["code"] == "provider_error"
+
+
+async def test_doc_search_shares_inflight_limit_and_releases_on_error(
+    server_client: httpx.AsyncClient,
+    runtime: ServerRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_release = asyncio.Event()
+    search_entered = asyncio.Event()
+    search_release = asyncio.Event()
+    search_calls = 0
+
+    async def hold_task(_reporter: Any) -> dict[str, Any]:
+        await task_release.wait()
+        return {}
+
+    async def slow_search(self: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal search_calls
+        search_calls += 1
+        search_entered.set()
+        await search_release.wait()
+        return []
+
+    synth_runner = AsyncMock(side_effect=hold_task)
+    monkeypatch.setattr(routes_tasks, "make_synth_runner", lambda **kw: synth_runner)
+    monkeypatch.setattr(
+        routes_sync,
+        "build_embedder",
+        lambda _cfg, *, dim_override=None: FakeEmbeddings(),
+    )
+    monkeypatch.setattr(HybridSearcher, "search", slow_search)
+
+    task_resp = await server_client.post("/v1/synth", json={})
+    assert task_resp.status_code == 200
+    task_id = task_resp.json()["task_id"]
+
+    search_req = asyncio.create_task(
+        server_client.post("/v1/doc/search", json={"q": "alpha", "limit": 5, "mode": "vector"})
+    )
+    try:
+        async with asyncio.timeout(5):
+            await search_entered.wait()
+            for path, payload in (
+                ("/v1/doc/search", {"q": "beta", "limit": 5, "mode": "vector"}),
+                ("/v1/check", {"llm_only": True}),
+                ("/v1/retrieve", {"q": "beta", "limit": 3}),
+                ("/v1/synth", {}),
+            ):
+                resp = await server_client.post(path, json=payload)
+                assert resp.status_code == 429, f"expected 429 for {path}, got {resp.status_code}"
+                assert resp.json()["error"]["code"] == "task_limit_reached"
+            assert search_calls == 1
+    finally:
+        search_release.set()
+        task_release.set()
+
+    assert (await search_req).status_code == 200
+    await wait_event_tape_final(server_client, task_id)
+    async with asyncio.timeout(5):
+        while runtime.manager.is_running(task_id):
+            await asyncio.sleep(0)
+
+    # Error inside doc_search must also release the slot.
+    def fail_embedder(_cfg: Any, *, dim_override: int | None = None) -> Any:
+        raise RuntimeError("embedder boom")
+
+    monkeypatch.setattr(routes_sync, "build_embedder", fail_embedder)
+    for _ in range(3):
+        err_resp = await server_client.post(
+            "/v1/doc/search", json={"q": "gamma", "limit": 5, "mode": "vector"}
+        )
+        assert err_resp.status_code == 400
+        assert err_resp.json()["error"]["code"] == "embedder_unavailable"
+
+
+async def test_retrieve_shares_inflight_limit_and_releases_slot(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    both_entered = asyncio.Event()
+    release = asyncio.Event()
+    retrieve_calls = 0
+
+    async def slow_retrieve(*_args: Any, **_kwargs: Any) -> RetrieveResult:
+        nonlocal retrieve_calls
+        retrieve_calls += 1
+        if retrieve_calls == 2:
+            both_entered.set()
+        await release.wait()
+        return RetrieveResult(chunks=[], page_refs=[])
+
+    monkeypatch.setattr(api_module, "retrieve", slow_retrieve)
+
+    async def run_stream() -> list[dict[str, Any]]:
+        async with server_client.stream(
+            "POST", "/v1/retrieve", json={"q": "scoping", "limit": 3}
+        ) as resp:
+            assert resp.status_code == 200
+            return [
+                json.loads(line)
+                for line in [ln async for ln in resp.aiter_lines()]
+                if line.strip()
+            ]
+
+    s1 = asyncio.create_task(run_stream())
+    s2 = asyncio.create_task(run_stream())
+    try:
+        async with asyncio.timeout(5):
+            await both_entered.wait()
+            overflow_retrieve = await server_client.post(
+                "/v1/retrieve", json={"q": "extra", "limit": 3}
+            )
+            assert overflow_retrieve.status_code == 429
+            assert overflow_retrieve.json()["error"]["code"] == "task_limit_reached"
+
+            overflow_check = await server_client.post("/v1/check", json={"llm_only": True})
+            assert overflow_check.status_code == 429
+            assert overflow_check.json()["error"]["code"] == "task_limit_reached"
+
+            overflow_synth = await server_client.post("/v1/synth", json={})
+            assert overflow_synth.status_code == 429
+            assert overflow_synth.json()["error"]["code"] == "task_limit_reached"
+
+            assert retrieve_calls == 2
+    finally:
+        release.set()
+
+    events1, events2 = await asyncio.gather(s1, s2)
+    assert events1[-1]["status"] == "succeeded"
+    assert events2[-1]["status"] == "succeeded"
+
+    # Immediately after streams complete, slots must be released.
+    after_events = await run_stream()
+    assert after_events[-1]["status"] == "succeeded"
+    assert retrieve_calls == 3
+
+    # Worker error (final{failed}) must also release its slot (cap=2, 3 calls prove no leak).
+    async def broken_retrieve(*_args: Any, **_kwargs: Any) -> RetrieveResult:
+        raise RuntimeError("retrieve boom")
+
+    monkeypatch.setattr(api_module, "retrieve", broken_retrieve)
+    for _ in range(3):
+        err_events = await run_stream()
+        assert err_events[-1]["status"] == "failed"
+        assert err_events[-1]["error"]["code"] == "engine_error"
+
+
+async def test_retrieve_disconnect_after_first_event_cancels_worker_and_frees_slot(
+    server_client: httpx.AsyncClient,
+    runtime: ServerRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disconnecting right after ``retrieve_started`` (before ``queue.get()``)
+    or before ASGI iterates the body must still cancel the worker and release
+    the shared admission slot."""
+    from fastapi import FastAPI
+    from fastapi.routing import APIRoute
+
+    from dikw_core.server.routes_retrieve import RetrieveRequest, make_router
+
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hanging_retrieve(*_args: Any, **_kwargs: Any) -> RetrieveResult:
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(api_module, "retrieve", hanging_retrieve)
+
+    # Drive the route directly so we can close the body_iterator right after
+    # reading the first ``retrieve_started`` chunk (ASGITransport buffers the
+    # full response and would advance past the first yield).
+    app = FastAPI()
+    app.state.runtime = runtime
+    router = make_router(auth_dep=lambda: None)
+    [route] = [r for r in router.routes if isinstance(r, APIRoute) and r.path == "/v1/retrieve"]
+
+    class _FakeRequest:
+        def __init__(self, app_obj: FastAPI) -> None:
+            self.app = app_obj
+
+    resp = await route.endpoint(
+        request=_FakeRequest(app),
+        body=RetrieveRequest(q="first-frame-disconnect", limit=3),
+    )
+    first_chunk = await anext(resp.body_iterator)
+    assert json.loads(first_chunk.decode("utf-8"))["type"] == "retrieve_started"
+    await entered.wait()
+    await resp.body_iterator.aclose()
+    assert cancelled.is_set()
+
+    # Also exercise ASGI abort BEFORE the body iterator is ever iterated.
+    entered.clear()
+    cancelled.clear()
+    resp_abort = await route.endpoint(
+        request=_FakeRequest(app),
+        body=RetrieveRequest(q="pre-iter-abort", limit=3),
+    )
+
+    async def failing_send(_message: dict[str, Any]) -> None:
+        raise RuntimeError("client disconnected before headers")
+
+    async def noop_receive() -> dict[str, Any]:
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(RuntimeError, match="client disconnected before headers"):
+        await resp_abort({"type": "http"}, noop_receive, failing_send)
+
+    # Cap is 2: 2 concurrent checks prove 0 slots leaked across both aborts.
+    both_entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def ok_check(
+        _root: Any, *, llm_only: bool = False, embed_only: bool = False
+    ) -> api_module.CheckReport:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            both_entered.set()
+        await release.wait()
+        return api_module.CheckReport(
+            llm=api_module.ProbeResult(ok=True, target="stub", detail="0ms"),
+            embed=None,
+            prompts=[],
+        )
+
+    monkeypatch.setattr(api_module, "check_providers", ok_check)
+    c1 = asyncio.create_task(server_client.post("/v1/check", json={"llm_only": True}))
+    c2 = asyncio.create_task(server_client.post("/v1/check", json={"llm_only": True}))
+    try:
+        async with asyncio.timeout(5):
+            await both_entered.wait()
+    finally:
+        release.set()
+    r1, r2 = await asyncio.gather(c1, c2)
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+
+
+async def test_retrieve_disconnect_releases_inflight_slot(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hanging_retrieve(*_args: Any, **_kwargs: Any) -> RetrieveResult:
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(api_module, "retrieve", hanging_retrieve)
+
+    req_task = asyncio.create_task(
+        server_client.post("/v1/retrieve", json={"q": "cancel-me", "limit": 3})
+    )
+    async with asyncio.timeout(5):
+        await entered.wait()
+        req_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await req_task
+        await cancelled.wait()
+
+    # Cap is 2: running 2 concurrent retrieves after disconnect proves 0 slots leaked.
+    both_entered = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+
+    async def concurrent_retrieve(*_args: Any, **_kwargs: Any) -> RetrieveResult:
+        nonlocal active
+        active += 1
+        if active == 2:
+            both_entered.set()
+        await release.wait()
+        return RetrieveResult(chunks=[], page_refs=[])
+
+    monkeypatch.setattr(api_module, "retrieve", concurrent_retrieve)
+
+    async def run_one() -> list[dict[str, Any]]:
+        async with server_client.stream(
+            "POST", "/v1/retrieve", json={"q": "after-cancel", "limit": 3}
+        ) as resp:
+            assert resp.status_code == 200
+            return [json.loads(ln) async for ln in resp.aiter_lines() if ln.strip()]
+
+    t1 = asyncio.create_task(run_one())
+    t2 = asyncio.create_task(run_one())
+    try:
+        async with asyncio.timeout(5):
+            await both_entered.wait()
+    finally:
+        release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1[-1]["status"] == "succeeded"
+    assert r2[-1]["status"] == "succeeded"

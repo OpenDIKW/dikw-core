@@ -40,7 +40,8 @@ Multipart import uses its own `DIKW_SERVER_MAX_IMPORT_BYTES` quota.
 
 `POST /v1/base/wisdom` accepts up to 1 MiB of UTF-8 text in `body`.
 `POST /v1/retrieve` accepts up to 4,096 Unicode characters in `q`.
-Exceeding either field limit returns HTTP 422 before a task or stream starts.
+`POST /v1/doc/search` accepts up to 4,096 Unicode characters in `q` and `limit` in `[1, 100]`.
+Exceeding any of these field limits returns HTTP 422 before work or a stream starts.
 
 Indexing splits long paragraphs at the chunker’s token budget (900 by
 default) or 16,384 characters, whichever comes first. Existing indexed
@@ -141,15 +142,18 @@ socket).
 ### Task admission limits
 
 Each server process accepts up to **4 unfinished tasks** across all task submission
-routes. Tasks count from admission through completion, including time spent writing
-the task row or waiting for the base write lock. Set `DIKW_SERVER_MAX_INFLIGHT_TASKS`
-to a positive integer before starting the server to change the total. Values below
-1 select 1. An unset or non-integer value selects the default.
+routes plus in-flight provider routes (`POST /v1/check`, `POST /v1/doc/search`, and
+`POST /v1/retrieve`). Tasks count from admission through completion, including time
+spent writing the task row or waiting for the base write lock; synchronous and
+streaming provider routes hold a slot for the duration of their work. Set
+`DIKW_SERVER_MAX_INFLIGHT_TASKS` to a positive integer before starting the server to
+change the total. Values below 1 select 1. An unset or non-integer value selects the
+default.
 
 One of those slots can run an eval at a time. When the total is full or an eval is
 already in flight and another eval arrives, the server returns HTTP 429 with
 `error.code` set to `task_limit_reached`. The rejected submission creates no task
-row and starts no runner. Retry after an active task finishes.
+row and starts no runner or provider call. Retry after an active operation finishes.
 
 ### Server-restart semantics for in-flight tasks
 

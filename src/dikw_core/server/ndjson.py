@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from fastapi.responses import StreamingResponse
@@ -42,15 +42,49 @@ def isoformat_now() -> str:
     return isoformat_utc_ms()
 
 
-def stream_response(stream: AsyncIterator[bytes]) -> StreamingResponse:
+class _TeardownStreamingResponse(StreamingResponse):
+    """``StreamingResponse`` that runs an async teardown hook even if ASGI
+    aborts before the body iterator is entered."""
+
+    def __init__(
+        self,
+        content: AsyncIterator[bytes],
+        *,
+        on_teardown: Callable[[], Awaitable[None]],
+        media_type: str,
+        headers: dict[str, str],
+    ) -> None:
+        super().__init__(content, media_type=media_type, headers=headers)
+        self._on_teardown = on_teardown
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._on_teardown()
+
+
+def stream_response(
+    stream: AsyncIterator[bytes],
+    *,
+    on_teardown: Callable[[], Awaitable[None]] | None = None,
+) -> StreamingResponse:
     """Wrap a byte stream as an NDJSON ``StreamingResponse``."""
+    # Hint to nginx + similar proxies that this stream must not be
+    # buffered. Document this in docs/server.md so deployers know
+    # to pair with `proxy_buffering off`.
+    headers = {"X-Accel-Buffering": "no"}
+    if on_teardown is not None:
+        return _TeardownStreamingResponse(
+            stream,
+            on_teardown=on_teardown,
+            media_type="application/x-ndjson",
+            headers=headers,
+        )
     return StreamingResponse(
         stream,
         media_type="application/x-ndjson",
-        # Hint to nginx + similar proxies that this stream must not be
-        # buffered. Document this in docs/server.md so deployers know
-        # to pair with `proxy_buffering off`.
-        headers={"X-Accel-Buffering": "no"},
+        headers=headers,
     )
 
 
