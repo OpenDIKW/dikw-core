@@ -12,11 +12,12 @@ import pytest
 
 from dikw_core import api as api_module
 from dikw_core.domains.info.search import HybridSearcher
-from dikw_core.schemas import RetrieveResult
-from dikw_core.server import routes_sync, routes_tasks
+from dikw_core.schemas import EmbeddingVersion, RetrieveResult
+from dikw_core.server import ndjson, routes_retrieve, routes_sync, routes_tasks
 from dikw_core.server.errors import ApiError
 from dikw_core.server.runtime import ServerRuntime
 from dikw_core.server.tasks import SqliteTaskStore, TaskManager, TaskRow, TaskStatus
+from dikw_core.storage.base import NotSupported
 
 from ..fakes import FakeEmbeddings
 from .conftest import wait_event_tape_final
@@ -567,3 +568,203 @@ async def test_retrieve_disconnect_releases_inflight_slot(
     r1, r2 = await asyncio.gather(t1, t2)
     assert r1[-1]["status"] == "succeeded"
     assert r2[-1]["status"] == "succeeded"
+
+
+async def test_doc_search_handles_not_supported_and_active_embed_version(
+    server_client: httpx.AsyncClient,
+    runtime: ServerRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover ``doc_search`` when storage raises ``NotSupported`` on
+    ``get_active_embed_version`` and when an active text version is pinned."""
+    captured: dict[str, Any] = {}
+
+    class _StubStorage:
+        def __init__(self, active: EmbeddingVersion | None, *, unsupported: bool = False) -> None:
+            self._active = active
+            self._unsupported = unsupported
+            self.closed = False
+
+        async def get_active_embed_version(self, *, modality: str) -> EmbeddingVersion | None:
+            assert modality == "text"
+            if self._unsupported:
+                raise NotSupported("no embed version table")
+            return self._active
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def fake_search(self: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(HybridSearcher, "search", fake_search)
+
+    # 1. NotSupported falls back cleanly to active_text=None.
+    unsupported_storage = _StubStorage(None, unsupported=True)
+
+    async def with_unsupported(_root: Any) -> tuple[Any, Any, Any]:
+        return runtime.cfg, runtime.root, unsupported_storage
+
+    monkeypatch.setattr(api_module, "_with_storage", with_unsupported)
+    resp_unsup = await server_client.post(
+        "/v1/doc/search", json={"q": "alpha", "limit": 5, "mode": "bm25"}
+    )
+    assert resp_unsup.status_code == 200
+    assert resp_unsup.json() == []
+    assert unsupported_storage.closed is True
+
+    # 2. Active text EmbeddingVersion pins version_id, model, and dim_override.
+    active = EmbeddingVersion(
+        version_id=7,
+        provider="openai_compat",
+        model="pinned-embed-model",
+        dim=64,
+        normalize=True,
+        distance="cosine",
+        modality="text",
+    )
+    active_storage = _StubStorage(active)
+
+    async def with_active(_root: Any) -> tuple[Any, Any, Any]:
+        return runtime.cfg, runtime.root, active_storage
+
+    def stub_embedder(_cfg: Any, *, dim_override: int | None = None) -> Any:
+        captured["dim_override"] = dim_override
+        return FakeEmbeddings()
+
+    orig_from_config = HybridSearcher.from_config
+
+    def spy_from_config(
+        storage: Any,
+        embedder: Any,
+        retrieval_cfg: Any,
+        *,
+        embedding_model: str,
+        text_version_id: int | None = None,
+    ) -> HybridSearcher:
+        captured["embedding_model"] = embedding_model
+        captured["text_version_id"] = text_version_id
+        return orig_from_config(
+            storage,
+            embedder,
+            retrieval_cfg,
+            embedding_model=embedding_model,
+            text_version_id=text_version_id,
+        )
+
+    monkeypatch.setattr(api_module, "_with_storage", with_active)
+    monkeypatch.setattr(routes_sync, "build_embedder", stub_embedder)
+    monkeypatch.setattr(HybridSearcher, "from_config", spy_from_config)
+
+    resp_active = await server_client.post(
+        "/v1/doc/search", json={"q": "beta", "limit": 5, "mode": "hybrid"}
+    )
+    assert resp_active.status_code == 200
+    assert resp_active.json() == []
+    assert active_storage.closed is True
+    assert captured == {
+        "dim_override": 64,
+        "embedding_model": "pinned-embed-model",
+        "text_version_id": 7,
+    }
+
+
+async def test_retrieve_api_error_emits_failed_event_and_releases_slot(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``ApiError`` raised inside ``api.retrieve`` lands as ``final{failed}``
+    with its code/detail and releases the admission slot."""
+
+    async def failing_retrieve(*_args: Any, **_kwargs: Any) -> RetrieveResult:
+        raise ApiError(
+            "upstream unavailable",
+            code="retrieve_denied",
+            detail={"retryable": True},
+            status_code=503,
+        )
+
+    monkeypatch.setattr(api_module, "retrieve", failing_retrieve)
+
+    # Cap is 2: 3 consecutive calls prove 0 slot leaks on ApiError.
+    for _ in range(3):
+        async with server_client.stream(
+            "POST", "/v1/retrieve", json={"q": "failing", "limit": 3}
+        ) as resp:
+            assert resp.status_code == 200
+            events = [json.loads(ln) async for ln in resp.aiter_lines() if ln.strip()]
+        final = events[-1]
+        assert final["type"] == "final"
+        assert final["status"] == "failed"
+        assert final["error"] == {
+            "code": "retrieve_denied",
+            "message": "upstream unavailable",
+            "detail": {"retryable": True},
+        }
+
+
+async def test_retrieve_setup_failure_after_acquire_releases_slot(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exception after ``acquire_slot`` and before returning the streaming
+    response must immediately release the slot."""
+    from fastapi.responses import StreamingResponse
+
+    orig_reporter = routes_retrieve._RetrieveStreamReporter
+    raised_once = False
+
+    def flaky_reporter(queue: Any) -> Any:
+        nonlocal raised_once
+        if not raised_once:
+            raised_once = True
+            raise RuntimeError("reporter setup failed")
+        return orig_reporter(queue)
+
+    monkeypatch.setattr(routes_retrieve, "_RetrieveStreamReporter", flaky_reporter)
+
+    with pytest.raises(RuntimeError, match="reporter setup failed"):
+        await server_client.post("/v1/retrieve", json={"q": "boom", "limit": 3})
+
+    # Cap is 2: running 2 concurrent retrieves immediately afterwards proves 0 leaked slots.
+    both_entered = asyncio.Event()
+    release = asyncio.Event()
+    active = 0
+
+    async def concurrent_retrieve(*_args: Any, **_kwargs: Any) -> RetrieveResult:
+        nonlocal active
+        active += 1
+        if active == 2:
+            both_entered.set()
+        await release.wait()
+        return RetrieveResult(chunks=[], page_refs=[])
+
+    monkeypatch.setattr(api_module, "retrieve", concurrent_retrieve)
+
+    async def run_one() -> list[dict[str, Any]]:
+        async with server_client.stream(
+            "POST", "/v1/retrieve", json={"q": "after-setup-error", "limit": 3}
+        ) as resp:
+            assert resp.status_code == 200
+            return [json.loads(ln) async for ln in resp.aiter_lines() if ln.strip()]
+
+    t1 = asyncio.create_task(run_one())
+    t2 = asyncio.create_task(run_one())
+    try:
+        async with asyncio.timeout(5):
+            await both_entered.wait()
+    finally:
+        release.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1[-1]["status"] == "succeeded"
+    assert r2[-1]["status"] == "succeeded"
+
+    # Also exercise default ``stream_response`` path (without ``on_teardown``).
+    async def empty_stream() -> Any:
+        if False:
+            yield b""
+
+    plain_resp = ndjson.stream_response(empty_stream())
+    assert type(plain_resp) is StreamingResponse
+    assert plain_resp.media_type == "application/x-ndjson"
+    assert plain_resp.headers["x-accel-buffering"] == "no"
