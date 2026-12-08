@@ -36,7 +36,9 @@ The server speaks JSON over HTTP under `/v1/`. Two route families:
 
 JSON request bodies have a 2 MiB wire limit, including chunked requests.
 The server returns HTTP 413 when the bytes received exceed that limit.
-Multipart import uses its own `DIKW_SERVER_MAX_IMPORT_BYTES` quota.
+Multipart import (`POST /v1/import`) enforces its own `DIKW_SERVER_MAX_IMPORT_BYTES`
+quota on the wire body before multipart parsing finishes (including chunked requests),
+returning HTTP 413 (`error.code == "import_too_large"`).
 
 `POST /v1/base/wisdom` accepts up to 1 MiB of UTF-8 text in `body`.
 `POST /v1/retrieve` accepts up to 4,096 Unicode characters in `q`.
@@ -142,10 +144,12 @@ socket).
 ### Task admission limits
 
 Each server process accepts up to **4 unfinished tasks** across all task submission
-routes plus in-flight provider routes (`POST /v1/check`, `POST /v1/doc/search`, and
-`POST /v1/retrieve`). Tasks count from admission through completion, including time
-spent writing the task row or waiting for the base write lock; synchronous and
-streaming provider routes hold a slot for the duration of their work. Set
+routes plus in-flight provider and import routes (`POST /v1/check`,
+`POST /v1/doc/search`, `POST /v1/retrieve`, and `POST /v1/import`). Tasks count
+from admission through completion, including time spent writing the task row or
+waiting for the base write lock; synchronous, streaming, and import routes hold a
+slot for the duration of their work (and reject excess imports before reading the
+request body). Set
 `DIKW_SERVER_MAX_INFLIGHT_TASKS` to a positive integer before starting the server to
 change the total. Values below 1 select 1. An unset or non-integer value selects the
 default.
@@ -369,10 +373,11 @@ token comes from the file, and so on.
   `(created_at DESC, task_id ASC)` keyset — clients must treat it as
   opaque and replay it verbatim on the next request. A tampered or
   forged cursor surfaces as `400 invalid_cursor`.
-* **Import payload size** — `POST /v1/import` caps both the compressed
-  upload payload and the total uncompressed extracted file size at 1 GiB
-  by default (plus bounded tar framing and member limits). Override via
-  `DIKW_SERVER_MAX_IMPORT_BYTES=<int>`.
+* **Import payload size** — `POST /v1/import` caps the raw multipart upload
+  body before multipart parsing finishes (including chunked requests, returning
+  HTTP `413` `import_too_large`), the compressed payload, and the total
+  uncompressed extracted file size at 1 GiB by default (plus bounded tar
+  framing and member limits). Override via `DIKW_SERVER_MAX_IMPORT_BYTES=<int>`.
 * **Page front-matter safety** — `GET /v1/base/pages/{path}` rejects YAML
   aliases, anchors, merge keys, circular references, and front-matter
   exceeding nesting depth or serialized JSON size caps with HTTP `422`
@@ -420,7 +425,9 @@ Error codes:
 
 | code | layer | meaning |
 |---|---|---|
-| `import_too_large` | request | exceeds `DIKW_SERVER_MAX_IMPORT_BYTES` (compressed or uncompressed) or archive framing/member limits |
+| `import_too_large` | request | exceeds `DIKW_SERVER_MAX_IMPORT_BYTES` (raw wire body, compressed, or uncompressed) or archive framing/member limits |
+| `import_timeout` | request | stalled or overly slow upload exceeded idle or total receive timeout (HTTP 408) |
+| `invalid_content_type` / `invalid_multipart` / `client_disconnected` | request | non-multipart `Content-Type`, malformed multipart body, or mid-upload client disconnect (HTTP 400) |
 | `import_asset_outside_root` | markdown safety | staged markdown references a local image outside `sources/` or inside `.dikw/` |
 | `import_frontmatter_unsafe` | markdown safety | staged markdown front-matter contains YAML aliases, anchors, merge keys, or exceeds depth/size limits |
 | `tar_path_traversal` / `tar_link_forbidden` / `tar_unexpected_path` / `tar_invalid` | tar safety | refused before extraction |
