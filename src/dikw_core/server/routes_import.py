@@ -19,6 +19,7 @@ request.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import gzip
 import json
@@ -26,18 +27,25 @@ import logging
 import os
 import shutil
 import tarfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, Request
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
+from python_multipart.exceptions import FormParserError
+from starlette.datastructures import FormData, UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Receive, Scope, Send
 
 from ..md_inspect import find_outside_root_refs, package_sha256, sha256_file
 from ..yaml_safe import YAMLSecurityError
 from ._time import isoformat_utc_ms
-from .errors import BadRequest
+from .errors import ApiError, BadRequest
 from .runtime import ServerRuntime, get_runtime
 
 logger = logging.getLogger(__name__)
@@ -47,6 +55,11 @@ logger = logging.getLogger(__name__)
 # 1 GiB is generous for an md+assets bundle but avoids the worst-case
 # wedge on a runaway tarball.
 _DEFAULT_MAX_IMPORT_BYTES = 1 * 1024 * 1024 * 1024
+# Maximum idle seconds waiting for the next ASGI ``http.request`` chunk and
+# maximum total seconds receiving the body during ``POST /v1/import`` so a
+# stalled or trickle-slow upload cannot pin a shared inflight slot indefinitely.
+_IMPORT_RECEIVE_IDLE_TIMEOUT_S = 30.0
+_IMPORT_RECEIVE_TOTAL_TIMEOUT_S = 300.0
 _EXTRACT_CHUNK_BYTES = 64 * 1024
 # Maximum bytes a single tar extended header (PAX / GNU longname / longlink)
 # may declare before ``tarfile`` reads it into memory.
@@ -107,59 +120,251 @@ class ImportResponse(BaseModel):
 # ---- router -------------------------------------------------------------
 
 
-def make_router(*, auth_dep: Any) -> APIRouter:
-    router = APIRouter(prefix="/v1", dependencies=[Depends(auth_dep)])
+def _import_too_large_error(
+    max_bytes: int, *, content_length: int | None = None
+) -> ApiError:
+    msg = f"import payload exceeds {max_bytes} bytes"
+    if content_length is not None:
+        msg = f"{msg} (content-length={content_length})"
+    return ApiError(
+        msg,
+        code="import_too_large",
+        detail={"max_bytes": max_bytes},
+        status_code=413,
+    )
 
-    @router.post("/import", response_model=ImportResponse)
-    async def import_sources(
-        request: Request,
-        payload: UploadFile = File(..., description="tar.gz of sources/"),
-        manifest: str = Form(..., description="JSON Manifest body."),
-    ) -> ImportResponse:
+
+def _parse_content_length(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+_IMPORT_OPENAPI_EXTRA: dict[str, Any] = {
+    "requestBody": {
+        "required": True,
+        "content": {
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object",
+                    "required": ["payload", "manifest"],
+                    "properties": {
+                        "payload": {
+                            "type": "string",
+                            "format": "binary",
+                            "description": "tar.gz of sources/",
+                        },
+                        "manifest": {
+                            "type": "string",
+                            "description": "JSON Manifest body.",
+                        },
+                    },
+                }
+            }
+        },
+    }
+}
+
+
+def _close_spool_files(files: list[Any]) -> None:
+    for fh in files:
+        with contextlib.suppress(Exception):
+            fh.close()
+
+
+class _StrictMultiPartParser(MultiPartParser):
+    """``MultiPartParser`` that records whether the closing boundary was seen."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.ended = False
+
+    def on_end(self) -> None:
+        self.ended = True
+
+
+class _ImportRoute(APIRoute):
+    """Bound ASGI ``http.request`` bytes and receive time on ``POST /v1/import``."""
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        max_bytes = _resolve_max_bytes()
+        received = 0
+        body_done = False
+        deadline = time.monotonic() + _IMPORT_RECEIVE_TOTAL_TIMEOUT_S
+
+        async def bounded_receive() -> Message:
+            nonlocal received, body_done
+            if body_done:
+                return await receive()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ApiError(
+                    "import upload exceeded total receive time limit",
+                    code="import_timeout",
+                    status_code=408,
+                )
+            try:
+                async with asyncio.timeout(
+                    min(_IMPORT_RECEIVE_IDLE_TIMEOUT_S, remaining)
+                ):
+                    message = await receive()
+            except TimeoutError:
+                raise ApiError(
+                    "import upload timed out waiting for request body",
+                    code="import_timeout",
+                    status_code=408,
+                ) from None
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > max_bytes:
+                    raise _import_too_large_error(max_bytes)
+                if not message.get("more_body", False):
+                    body_done = True
+            return message
+
+        async def close_on_early_reject(message: Message) -> None:
+            # When rejecting before the request body has been fully drained,
+            # send ``Connection: close`` so HTTP/1.1 servers (e.g. uvicorn's
+            # httptools backend) close the socket instead of keeping an unread
+            # body connection alive.
+            if (
+                not body_done
+                and message["type"] == "http.response.start"
+                and message.get("status", 200) >= 400
+            ):
+                headers = list(message.get("headers", []))
+                if not any(k.lower() == b"connection" for k, _ in headers):
+                    headers.append((b"connection", b"close"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await super().handle(scope, bounded_receive, close_on_early_reject)
+
+
+async def _parse_import_form(request: Request) -> FormData:
+    content_type = (
+        request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    )
+    if content_type != "multipart/form-data":
+        raise BadRequest(
+            "import requires multipart/form-data",
+            code="invalid_content_type",
+        )
+    parser = _StrictMultiPartParser(request.headers, request.stream())
+    try:
+        form = await parser.parse()
+    except (MultiPartException, FormParserError, UnicodeError, LookupError) as exc:
+        # ``python_multipart`` raises ``FormParserError`` / ``MultipartParseError``
+        # and declared charsets can raise ``UnicodeError`` / ``LookupError``,
+        # none of which Starlette's ``MultiPartParser.parse`` catches or cleans
+        # up. Close any already-opened spool files before surfacing a 400 error.
+        _close_spool_files(parser._files_to_close_on_error)
+        message = exc.message if isinstance(exc, MultiPartException) else str(exc)
+        raise BadRequest(message, code="invalid_multipart") from exc
+    except ClientDisconnect as exc:
+        _close_spool_files(parser._files_to_close_on_error)
+        raise BadRequest(
+            "client disconnected while uploading import payload",
+            code="client_disconnected",
+        ) from exc
+    except BaseException:
+        # Starlette's ``MultiPartParser.parse`` only closes in-progress spool
+        # files on ``(MultiPartException, OSError)``. Close them here too so an
+        # ASGI receive abort (413 ``ApiError`` / 408 timeout) or cancellation
+        # immediately releases any partially spooled temp files.
+        _close_spool_files(parser._files_to_close_on_error)
+        raise
+    if not parser.ended:
+        # Reject truncated multipart uploads that reached EOF without the
+        # closing ``--boundary--`` delimiter, closing any opened spool files.
+        _close_spool_files(parser._files_to_close_on_error)
+        raise BadRequest(
+            "multipart request body was truncated before closing boundary",
+            code="invalid_multipart",
+        )
+    return form
+
+
+def make_router(*, auth_dep: Any) -> APIRouter:
+    router = APIRouter(
+        prefix="/v1",
+        dependencies=[Depends(auth_dep)],
+        route_class=_ImportRoute,
+    )
+
+    @router.post(
+        "/import",
+        response_model=ImportResponse,
+        openapi_extra=_IMPORT_OPENAPI_EXTRA,
+    )
+    async def import_sources(request: Request) -> ImportResponse:
         rt: ServerRuntime = get_runtime(request.app)
         max_bytes = _resolve_max_bytes()
 
-        # Cheap content-length pre-check; the per-write counter inside
-        # ``_save_payload`` is the authoritative limit.
-        cl = request.headers.get("content-length")
-        if cl is not None and int(cl) > max_bytes:
-            raise BadRequest(
-                f"import payload exceeds {max_bytes} bytes (content-length={cl})",
-                code="import_too_large",
-                detail={"max_bytes": max_bytes},
-            )
+        # Share TaskManager's in-flight admission budget before reading any
+        # body bytes so parallel imports cannot amplify multipart spooling.
+        async with rt.manager.inflight_slot(op="import"):
+            # Cheap Content-Length pre-check before touching the body stream;
+            # ``_ImportRoute``'s ASGI ``bounded_receive`` enforces the same
+            # ``max_bytes`` cap on the wire for chunked or lying requests, and
+            # ``_save_payload`` / ``_extract_safely`` enforce payload and
+            # uncompressed quotas downstream.
+            cl = _parse_content_length(request.headers.get("content-length"))
+            if cl is not None and cl > max_bytes:
+                raise _import_too_large_error(max_bytes, content_length=cl)
 
-        manifest_obj = _parse_manifest(manifest)
+            form = await _parse_import_form(request)
+            try:
+                payload = form.get("payload")
+                if not isinstance(payload, UploadFile):
+                    raise BadRequest(
+                        "missing or invalid 'payload' file part",
+                        code="payload_missing",
+                    )
+                manifest = form.get("manifest")
+                if not isinstance(manifest, str):
+                    raise BadRequest(
+                        "missing or invalid 'manifest' form field",
+                        code="manifest_missing",
+                    )
 
-        import_id = uuid.uuid4().hex[:12]
-        staging_root = rt.root / STAGING_DIRNAME / import_id
-        staging_root.parent.mkdir(parents=True, exist_ok=True)
-        staging_root.mkdir(parents=True, exist_ok=False)
+                manifest_obj = _parse_manifest(manifest)
 
-        try:
-            tarball_path = staging_root / "_payload.tar.gz"
-            written = await _save_payload(payload, tarball_path, max_bytes)
-            _extract_safely(tarball_path, staging_root, max_bytes=max_bytes)
-            os.unlink(tarball_path)
-            file_rejects = _verify_manifest(staging_root, manifest_obj)
-            _verify_markdown_refs(staging_root, manifest_obj)
-            # Mutating ``<base>/sources/`` must serialize with ingest
-            # (which scans that tree) and with other concurrent imports
-            # (which would otherwise race on the same archive paths).
-            # ``ingest_lock`` is the runtime-wide single-writer guard.
-            async with rt.ingest_lock:
-                committed, rejected = _commit_packages(
-                    staging_root,
-                    manifest_obj,
-                    base_root=rt.root,
-                    file_rejects=file_rejects,
-                )
-        finally:
-            # staging is purely an internal staging area — clean it up
-            # whether the request succeeds or fails so we never leak
-            # disk. Per-package commit errors are already attributed
-            # to ``rejected`` above.
-            shutil.rmtree(staging_root, ignore_errors=True)
+                import_id = uuid.uuid4().hex[:12]
+                staging_root = rt.root / STAGING_DIRNAME / import_id
+                staging_root.parent.mkdir(parents=True, exist_ok=True)
+                staging_root.mkdir(parents=True, exist_ok=False)
+
+                try:
+                    tarball_path = staging_root / "_payload.tar.gz"
+                    written = await _save_payload(payload, tarball_path, max_bytes)
+                    _extract_safely(tarball_path, staging_root, max_bytes=max_bytes)
+                    os.unlink(tarball_path)
+                    file_rejects = _verify_manifest(staging_root, manifest_obj)
+                    _verify_markdown_refs(staging_root, manifest_obj)
+                    # Mutating ``<base>/sources/`` must serialize with ingest
+                    # (which scans that tree) and with other concurrent imports
+                    # (which would otherwise race on the same archive paths).
+                    # ``ingest_lock`` is the runtime-wide single-writer guard.
+                    async with rt.ingest_lock:
+                        committed, rejected = _commit_packages(
+                            staging_root,
+                            manifest_obj,
+                            base_root=rt.root,
+                            file_rejects=file_rejects,
+                        )
+                finally:
+                    # staging is purely an internal staging area — clean it up
+                    # whether the request succeeds or fails so we never leak
+                    # disk. Per-package commit errors are already attributed
+                    # to ``rejected`` above.
+                    shutil.rmtree(staging_root, ignore_errors=True)
+            finally:
+                await form.close()
 
         return ImportResponse(
             import_id=import_id,
@@ -219,11 +424,7 @@ async def _save_payload(
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise BadRequest(
-                    f"import payload exceeds {max_bytes} bytes",
-                    code="import_too_large",
-                    detail={"max_bytes": max_bytes},
-                )
+                raise _import_too_large_error(max_bytes)
             fh.write(chunk)
     return total
 

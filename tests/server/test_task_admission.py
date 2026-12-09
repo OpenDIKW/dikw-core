@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -13,13 +14,14 @@ import pytest
 from dikw_core import api as api_module
 from dikw_core.domains.info.search import HybridSearcher
 from dikw_core.schemas import EmbeddingVersion, RetrieveResult
-from dikw_core.server import ndjson, routes_retrieve, routes_sync, routes_tasks
+from dikw_core.server import ndjson, routes_import, routes_retrieve, routes_sync, routes_tasks
 from dikw_core.server.errors import ApiError
 from dikw_core.server.runtime import ServerRuntime
 from dikw_core.server.tasks import SqliteTaskStore, TaskManager, TaskRow, TaskStatus
 from dikw_core.storage.base import NotSupported
 
 from ..fakes import FakeEmbeddings
+from ._import_helpers import packages_manifest, tar_bytes
 from .conftest import wait_event_tape_final
 
 
@@ -768,3 +770,177 @@ async def test_retrieve_setup_failure_after_acquire_releases_slot(
     assert type(plain_resp) is StreamingResponse
     assert plain_resp.media_type == "application/x-ndjson"
     assert plain_resp.headers["x-accel-buffering"] == "no"
+
+
+async def test_import_shares_inflight_limit_and_skips_spooling_when_full(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``POST /v1/import`` shares ``DIKW_SERVER_MAX_INFLIGHT_TASKS`` and rejects
+    excess parallel imports with 429 before reading or spooling their body."""
+    both_entered = asyncio.Event()
+    release = asyncio.Event()
+    orig_save = routes_import._save_payload
+    active = 0
+
+    async def paused_save(payload: Any, dest: Any, max_bytes: int) -> int:
+        nonlocal active
+        active += 1
+        if active == 2:
+            both_entered.set()
+        await release.wait()
+        return await orig_save(payload, dest, max_bytes)
+
+    monkeypatch.setattr(routes_import, "_save_payload", paused_save)
+
+    def _make_import_kwargs(name: str) -> dict[str, Any]:
+        files = {f"sources/{name}.md": f"# {name}\nhello\n".encode()}
+        manifest = packages_manifest(
+            files, [{"md_path": f"sources/{name}.md", "asset_paths": []}]
+        )
+        return {
+            "files": {"payload": ("u.tar.gz", tar_bytes(files), "application/gzip")},
+            "data": {"manifest": json.dumps(manifest)},
+        }
+
+    req1 = asyncio.create_task(server_client.post("/v1/import", **_make_import_kwargs("one")))
+    req2 = asyncio.create_task(server_client.post("/v1/import", **_make_import_kwargs("two")))
+    try:
+        async with asyncio.timeout(5):
+            await both_entered.wait()
+
+            async def never_read() -> AsyncIterator[bytes]:
+                pytest.fail("rejected 429 import must not read or spool body")
+                yield b""  # pragma: no cover
+
+            overflow_import = await server_client.post(
+                "/v1/import",
+                headers={"content-type": "multipart/form-data; boundary=overflow"},
+                content=never_read(),
+            )
+            assert overflow_import.status_code == 429
+            assert overflow_import.json()["error"]["code"] == "task_limit_reached"
+
+            overflow_task = await server_client.post("/v1/synth", json={})
+            assert overflow_task.status_code == 429
+            assert overflow_task.json()["error"]["code"] == "task_limit_reached"
+
+            overflow_check = await server_client.post("/v1/check", json={"llm_only": True})
+            assert overflow_check.status_code == 429
+            assert overflow_check.json()["error"]["code"] == "task_limit_reached"
+    finally:
+        release.set()
+
+    resp1, resp2 = await asyncio.gather(req1, req2)
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+
+    # Slots are freed after imports complete; another import succeeds.
+    retry = await server_client.post("/v1/import", **_make_import_kwargs("three"))
+    assert retry.status_code == 200
+
+
+async def test_import_blocked_when_tasks_fill_inflight_limit_and_413_frees_slot(
+    server_client: httpx.AsyncClient,
+    runtime: ServerRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tasks filling ``DIKW_SERVER_MAX_INFLIGHT_TASKS`` reject ``POST /v1/import``
+    with 429 before reading the upload stream, and 413/400/408 rejections release slots."""
+    release = asyncio.Event()
+
+    async def hold(_reporter: Any) -> dict[str, Any]:
+        await release.wait()
+        return {}
+
+    monkeypatch.setattr(routes_tasks, "make_synth_runner", lambda **kw: hold)
+
+    t1 = await server_client.post("/v1/synth", json={})
+    t2 = await server_client.post("/v1/synth", json={})
+    assert t1.status_code == 200
+    assert t2.status_code == 200
+    t1_id = t1.json()["task_id"]
+    t2_id = t2.json()["task_id"]
+    try:
+        async def never_read() -> AsyncIterator[bytes]:
+            pytest.fail("429 import must not read body while tasks fill quota")
+            yield b""  # pragma: no cover
+
+        rejected = await server_client.post(
+            "/v1/import",
+            headers={"content-type": "multipart/form-data; boundary=full"},
+            content=never_read(),
+        )
+        assert rejected.status_code == 429
+        assert rejected.json()["error"]["code"] == "task_limit_reached"
+    finally:
+        release.set()
+
+    await wait_event_tape_final(server_client, t1_id)
+    await wait_event_tape_final(server_client, t2_id)
+    async with asyncio.timeout(5):
+        while runtime.manager.is_running(t1_id) or runtime.manager.is_running(t2_id):
+            await asyncio.sleep(0)
+
+    # Cap is 2: repeated Content-Length 413, chunked 413, malformed 400, and
+    # idle-timeout 408 rejections must all release their inflight slot cleanly.
+    with monkeypatch.context() as patch:
+        patch.setenv("DIKW_SERVER_MAX_IMPORT_BYTES", "64")
+        for _ in range(3):
+            r = await server_client.post(
+                "/v1/import",
+                headers={
+                    "content-type": "multipart/form-data; boundary=small",
+                    "content-length": "512",
+                },
+                content=b"",
+            )
+            assert r.status_code == 413
+            assert r.json()["error"]["code"] == "import_too_large"
+
+        for _ in range(3):
+            async def over_chunked() -> AsyncIterator[bytes]:
+                yield b"--chk\r\n" + b"x" * 100
+
+            rc = await server_client.post(
+                "/v1/import",
+                headers={"content-type": "multipart/form-data; boundary=chk"},
+                content=over_chunked(),
+            )
+            assert rc.status_code == 413
+            assert rc.json()["error"]["code"] == "import_too_large"
+
+    for _ in range(3):
+        rm = await server_client.post(
+            "/v1/import",
+            headers={"content-type": "multipart/form-data; boundary=bad"},
+            content=b"garbage-multipart",
+        )
+        assert rm.status_code == 400
+        assert rm.json()["error"]["code"] == "invalid_multipart"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes_import, "_IMPORT_RECEIVE_IDLE_TIMEOUT_S", 0.05)
+        for _ in range(3):
+            async def stalled() -> AsyncIterator[bytes]:
+                await asyncio.Event().wait()
+                yield b""  # pragma: no cover
+
+            rt_resp = await server_client.post(
+                "/v1/import",
+                headers={"content-type": "multipart/form-data; boundary=stall"},
+                content=stalled(),
+            )
+            assert rt_resp.status_code == 408
+            assert rt_resp.json()["error"]["code"] == "import_timeout"
+
+    files = {"sources/after.md": b"# after\n"}
+    manifest = packages_manifest(
+        files, [{"md_path": "sources/after.md", "asset_paths": []}]
+    )
+    ok = await server_client.post(
+        "/v1/import",
+        files={"payload": ("u.tar.gz", tar_bytes(files), "application/gzip")},
+        data={"manifest": json.dumps(manifest)},
+    )
+    assert ok.status_code == 200

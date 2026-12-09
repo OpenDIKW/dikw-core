@@ -13,9 +13,11 @@ reject, commit-to-sources) live in ``test_import_packages.py``.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import tarfile
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -233,8 +235,527 @@ async def test_import_too_large_rejected(
         files={"payload": ("u.tar.gz", payload, "application/gzip")},
         data={"manifest": json.dumps(manifest)},
     )
-    assert resp.status_code == 400
-    assert resp.json()["error"]["code"] == "import_too_large"
+    assert resp.status_code == 413
+    assert resp.headers.get("connection") == "close"
+    body = resp.json()
+    assert body["error"]["code"] == "import_too_large"
+    assert body["error"]["detail"]["max_bytes"] == 256
+
+
+@pytest.mark.asyncio
+async def test_import_oversized_content_length_rejected_before_multipart_spool(
+    server_client: httpx.AsyncClient,
+    base_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An oversized ``Content-Length`` must be rejected with 413 before
+    Starlette's multipart parser runs or reads any request body bytes."""
+    import starlette.formparsers
+
+    monkeypatch.setenv("DIKW_SERVER_MAX_IMPORT_BYTES", "512")
+
+    parse_called = False
+    orig_parse = starlette.formparsers.MultiPartParser.parse
+
+    async def spy_parse(self: Any) -> Any:
+        nonlocal parse_called
+        parse_called = True
+        return await orig_parse(self)
+
+    monkeypatch.setattr(starlette.formparsers.MultiPartParser, "parse", spy_parse)
+
+    async def never_read() -> AsyncIterator[bytes]:
+        pytest.fail("body stream must not be read when Content-Length exceeds quota")
+        yield b""  # pragma: no cover
+
+    resp = await server_client.post(
+        "/v1/import",
+        headers={
+            "content-type": "multipart/form-data; boundary=testboundary",
+            "content-length": "4096",
+        },
+        content=never_read(),
+    )
+    assert resp.status_code == 413
+    assert resp.headers.get("connection") == "close"
+    body = resp.json()
+    assert body["error"]["code"] == "import_too_large"
+    assert body["error"]["detail"]["max_bytes"] == 512
+    assert not parse_called
+    staging_parent = base_root / ".dikw" / "staging"
+    assert not staging_parent.exists() or list(staging_parent.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_import_chunked_body_aborts_before_spooling_past_quota(
+    server_client: httpx.AsyncClient,
+    base_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunked multipart upload with no ``Content-Length`` must abort mid-stream
+    as soon as received ASGI bytes exceed ``DIKW_SERVER_MAX_IMPORT_BYTES``,
+    closing any partially opened spool file immediately."""
+    import starlette.formparsers
+
+    monkeypatch.setenv("DIKW_SERVER_MAX_IMPORT_BYTES", "1024")
+
+    opened_spools: list[Any] = []
+    orig_spool = starlette.formparsers.SpooledTemporaryFile
+
+    def tracked_spool(*args: Any, **kwargs: Any) -> Any:
+        fh = orig_spool(*args, **kwargs)
+        opened_spools.append(fh)
+        return fh
+
+    monkeypatch.setattr(starlette.formparsers, "SpooledTemporaryFile", tracked_spool)
+
+    boundary = b"testboundary"
+    part_header = (
+        b"--" + boundary + b"\r\n"
+        b'Content-Disposition: form-data; name="payload"; filename="u.tar.gz"\r\n'
+        b"Content-Type: application/gzip\r\n\r\n"
+    )
+    chunks_sent = 0
+
+    async def stream() -> AsyncIterator[bytes]:
+        nonlocal chunks_sent
+        chunks_sent += 1
+        yield part_header
+        chunks_sent += 1
+        yield b"x" * 512  # starts spooling file part; still under 1024 bytes
+        chunks_sent += 1
+        yield b"y" * 512  # pushes received bytes past 1024 -> must abort here
+        pytest.fail("read past the import wire limit")
+
+    resp = await server_client.post(
+        "/v1/import",
+        headers={"content-type": f"multipart/form-data; boundary={boundary.decode()}"},
+        content=stream(),
+    )
+    assert resp.status_code == 413
+    assert resp.headers.get("connection") == "close"
+    body = resp.json()
+    assert body["error"]["code"] == "import_too_large"
+    assert body["error"]["detail"]["max_bytes"] == 1024
+    assert chunks_sent == 3
+    assert opened_spools
+    assert all(fh.closed for fh in opened_spools)
+    staging_parent = base_root / ".dikw" / "staging"
+    assert not staging_parent.exists() or list(staging_parent.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_import_lying_content_length_aborts_at_wire_quota(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A small or malformed ``Content-Length`` header cannot bypass the receive
+    byte counter."""
+    monkeypatch.setenv("DIKW_SERVER_MAX_IMPORT_BYTES", "512")
+
+    boundary = b"lyingboundary"
+    part_header = (
+        b"--" + boundary + b"\r\n"
+        b'Content-Disposition: form-data; name="payload"; filename="u.tar.gz"\r\n'
+        b"Content-Type: application/gzip\r\n\r\n"
+    )
+
+    for bad_cl in ("100", "not-a-number"):
+
+        async def stream() -> AsyncIterator[bytes]:
+            yield part_header
+            yield b"z" * 450  # crosses 512 bytes
+            pytest.fail("read past the import wire limit")
+
+        resp = await server_client.post(
+            "/v1/import",
+            headers={
+                "content-type": f"multipart/form-data; boundary={boundary.decode()}",
+                "content-length": bad_cl,
+            },
+            content=stream(),
+        )
+        assert resp.status_code == 413
+        assert resp.json()["error"]["code"] == "import_too_large"
+
+
+@pytest.mark.asyncio
+async def test_import_unauthenticated_rejected_before_reading_body(
+    server_client_with_token: tuple[httpx.AsyncClient, str],
+) -> None:
+    """When auth is enabled, an unauthenticated ``POST /v1/import`` must fail
+    with 401 before reading or spooling any request body bytes."""
+    client, _token = server_client_with_token
+
+    async def never_read() -> AsyncIterator[bytes]:
+        pytest.fail("body must not be read for unauthenticated import")
+        yield b""  # pragma: no cover
+
+    resp = await client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data; boundary=authboundary"},
+        content=never_read(),
+    )
+    assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_import_rejects_bad_content_type_and_missing_multipart_parts(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-multipart requests, malformed multipart bodies (including
+    ``python-multipart`` ``FormParserError`` and truncated uploads), and missing
+    required parts return clean 4xx ``ApiError`` envelopes without leaking spool files."""
+    import starlette.formparsers
+
+    opened_spools: list[Any] = []
+    orig_spool = starlette.formparsers.SpooledTemporaryFile
+
+    def tracked_spool(*args: Any, **kwargs: Any) -> Any:
+        fh = orig_spool(*args, **kwargs)
+        opened_spools.append(fh)
+        return fh
+
+    monkeypatch.setattr(starlette.formparsers, "SpooledTemporaryFile", tracked_spool)
+
+    # Wrong Content-Type rejected before reading body.
+    async def never_read() -> AsyncIterator[bytes]:
+        pytest.fail("non-multipart body should not be read")
+        yield b""  # pragma: no cover
+
+    bad_ct = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "application/json"},
+        content=never_read(),
+    )
+    assert bad_ct.status_code == 400
+    assert bad_ct.json()["error"]["code"] == "invalid_content_type"
+
+    # Missing boundary -> 400 invalid_multipart.
+    no_boundary = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data"},
+        content=b"",
+    )
+    assert no_boundary.status_code == 400
+    assert no_boundary.json()["error"]["code"] == "invalid_multipart"
+
+    # Malformed body mismatching declared boundary -> 400 invalid_multipart (not 500).
+    bad_body = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data; boundary=testboundary"},
+        content=b"not-a-valid-multipart-body",
+    )
+    assert bad_body.status_code == 400
+    assert bad_body.json()["error"]["code"] == "invalid_multipart"
+
+    # Overlong boundary (>256 bytes) -> 400 invalid_multipart (not 500).
+    overlong_boundary = await server_client.post(
+        "/v1/import",
+        headers={"content-type": f"multipart/form-data; boundary={'a' * 300}"},
+        content=b"",
+    )
+    assert overlong_boundary.status_code == 400
+    assert overlong_boundary.json()["error"]["code"] == "invalid_multipart"
+
+    # Valid file part followed by malformed second part header -> 400 + spool closed.
+    opened_spools.clear()
+    bad_second_header = (
+        b"--hb\r\n"
+        b'Content-Disposition: form-data; name="payload"; filename="u.tar.gz"\r\n'
+        b"Content-Type: application/gzip\r\n\r\n"
+        b"partial-data\r\n"
+        b"--hb\r\n"
+        b"Bad Header: 1\r\n\r\n"
+    )
+    bad_hdr_resp = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data; boundary=hb"},
+        content=bad_second_header,
+    )
+    assert bad_hdr_resp.status_code == 400
+    assert bad_hdr_resp.json()["error"]["code"] == "invalid_multipart"
+    assert opened_spools
+    assert all(fh.closed for fh in opened_spools)
+
+    # Truncated multipart upload (file part opened, EOF without closing boundary)
+    # -> 400 invalid_multipart and spool file closed immediately.
+    opened_spools.clear()
+    truncated_body = (
+        b"--trunc\r\n"
+        b'Content-Disposition: form-data; name="payload"; filename="u.tar.gz"\r\n'
+        b"Content-Type: application/gzip\r\n\r\n"
+        b"unterminated-bytes"
+    )
+    trunc_resp = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data; boundary=trunc"},
+        content=truncated_body,
+    )
+    assert trunc_resp.status_code == 400
+    assert trunc_resp.json()["error"]["code"] == "invalid_multipart"
+    assert opened_spools
+    assert all(fh.closed for fh in opened_spools)
+
+    # Truncated multipart AFTER complete payload + manifest parts (trailing
+    # unfinished part with no closing --boundary--) -> must NOT commit; 400.
+    opened_spools.clear()
+    files = {"sources/trunc_after.md": b"# trunc\n"}
+    manifest = packages_manifest(
+        files, [{"md_path": "sources/trunc_after.md", "asset_paths": []}]
+    )
+    payload = tar_bytes(files)
+    trunc_after_valid = (
+        b"--ta\r\n"
+        b'Content-Disposition: form-data; name="payload"; filename="u.tar.gz"\r\n'
+        b"Content-Type: application/gzip\r\n\r\n"
+        + payload
+        + b"\r\n--ta\r\n"
+        b'Content-Disposition: form-data; name="manifest"\r\n\r\n'
+        + json.dumps(manifest).encode()
+        + b"\r\n--ta\r\n"
+        b'Content-Disposition: form-data; name="extra"\r\n\r\npartial'
+    )
+    trunc_after_resp = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data; boundary=ta"},
+        content=trunc_after_valid,
+    )
+    assert trunc_after_resp.status_code == 400
+    assert trunc_after_resp.json()["error"]["code"] == "invalid_multipart"
+    assert opened_spools
+    assert all(fh.closed for fh in opened_spools)
+
+    # Invalid charset / UnicodeError during multipart field decode (e.g. punycode
+    # raises bare UnicodeError, not UnicodeDecodeError) -> 400 invalid_multipart (not 500).
+    bad_cs_body = (
+        b"--cs\r\n"
+        b'Content-Disposition: form-data; name="manifest"\r\n\r\n'
+        b"zzzzzzzzz\r\n"
+        b"--cs--\r\n"
+    )
+    cs_resp = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data; boundary=cs; charset=punycode"},
+        content=bad_cs_body,
+    )
+    assert cs_resp.status_code == 400
+    assert cs_resp.json()["error"]["code"] == "invalid_multipart"
+
+    # Missing payload part -> 400 payload_missing.
+    missing_payload = await server_client.post(
+        "/v1/import",
+        data={"manifest": json.dumps({"files": [], "packages": [], "total_bytes": 0})},
+        files={"other": ("x.txt", b"hi", "text/plain")},
+    )
+    assert missing_payload.status_code == 400
+    assert missing_payload.json()["error"]["code"] == "payload_missing"
+
+    # Missing manifest part -> 400 manifest_missing.
+    missing_manifest = await server_client.post(
+        "/v1/import",
+        files={"payload": ("u.tar.gz", tar_bytes({"sources/a.md": b"hi"}), "application/gzip")},
+    )
+    assert missing_manifest.status_code == 400
+    assert missing_manifest.json()["error"]["code"] == "manifest_missing"
+
+
+@pytest.mark.asyncio
+async def test_import_stalled_upload_times_out_and_closes_spool(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled upload must time out with 408 ``import_timeout``, close any
+    partially opened spool file, and release its inflight slot."""
+    import starlette.formparsers
+
+    from dikw_core.server import routes_import
+
+    monkeypatch.setattr(routes_import, "_IMPORT_RECEIVE_IDLE_TIMEOUT_S", 0.05)
+
+    opened_spools: list[Any] = []
+    orig_spool = starlette.formparsers.SpooledTemporaryFile
+
+    def tracked_spool(*args: Any, **kwargs: Any) -> Any:
+        fh = orig_spool(*args, **kwargs)
+        opened_spools.append(fh)
+        return fh
+
+    monkeypatch.setattr(starlette.formparsers, "SpooledTemporaryFile", tracked_spool)
+
+    stall = asyncio.Event()
+
+    async def stalled_stream() -> AsyncIterator[bytes]:
+        yield (
+            b"--stall\r\n"
+            b'Content-Disposition: form-data; name="payload"; filename="u.tar.gz"\r\n'
+            b"Content-Type: application/gzip\r\n\r\n"
+            b"abc"
+        )
+        await stall.wait()
+
+    resp = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data; boundary=stall"},
+        content=stalled_stream(),
+    )
+    assert resp.status_code == 408
+    assert resp.json()["error"]["code"] == "import_timeout"
+    assert opened_spools
+    assert all(fh.closed for fh in opened_spools)
+
+
+@pytest.mark.asyncio
+async def test_import_trickle_upload_exceeds_total_timeout_and_closes_spool(
+    server_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A trickle-slow upload that keeps resetting the idle timer must still abort
+    with 408 ``import_timeout`` once total receive time is exceeded."""
+    import starlette.formparsers
+
+    from dikw_core.server import routes_import
+
+    monkeypatch.setattr(routes_import, "_IMPORT_RECEIVE_IDLE_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(routes_import, "_IMPORT_RECEIVE_TOTAL_TIMEOUT_S", 0.08)
+
+    opened_spools: list[Any] = []
+    orig_spool = starlette.formparsers.SpooledTemporaryFile
+
+    def tracked_spool(*args: Any, **kwargs: Any) -> Any:
+        fh = orig_spool(*args, **kwargs)
+        opened_spools.append(fh)
+        return fh
+
+    monkeypatch.setattr(starlette.formparsers, "SpooledTemporaryFile", tracked_spool)
+
+    async def trickle_stream() -> AsyncIterator[bytes]:
+        yield (
+            b"--trickle\r\n"
+            b'Content-Disposition: form-data; name="payload"; filename="u.tar.gz"\r\n'
+            b"Content-Type: application/gzip\r\n\r\n"
+        )
+        for _ in range(20):
+            await asyncio.sleep(0.02)
+            yield b"a"
+
+    resp = await server_client.post(
+        "/v1/import",
+        headers={"content-type": "multipart/form-data; boundary=trickle"},
+        content=trickle_stream(),
+    )
+    assert resp.status_code == 408
+    assert resp.json()["error"]["code"] == "import_timeout"
+    assert opened_spools
+    assert all(fh.closed for fh in opened_spools)
+
+
+@pytest.mark.asyncio
+async def test_import_client_disconnect_returns_400_and_closes_spool(
+    runtime: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-upload ``http.disconnect`` closes any opened spool file and returns
+    a clean 400 ``client_disconnected`` response without an unhandled 500."""
+    import starlette.formparsers
+
+    from dikw_core.server.app import build_app
+
+    opened_spools: list[Any] = []
+    orig_spool = starlette.formparsers.SpooledTemporaryFile
+
+    def tracked_spool(*args: Any, **kwargs: Any) -> Any:
+        fh = orig_spool(*args, **kwargs)
+        opened_spools.append(fh)
+        return fh
+
+    monkeypatch.setattr(starlette.formparsers, "SpooledTemporaryFile", tracked_spool)
+
+    async def _factory() -> Any:
+        return runtime
+
+    app = build_app(runtime_factory=_factory, auth=runtime.auth)
+    messages = iter(
+        [
+            {
+                "type": "http.request",
+                "body": (
+                    b"--disc\r\n"
+                    b'Content-Disposition: form-data; name="payload"; filename="u.tar.gz"\r\n'
+                    b"Content-Type: application/gzip\r\n\r\n"
+                    b"partial"
+                ),
+                "more_body": True,
+            },
+            {"type": "http.disconnect"},
+        ]
+    )
+
+    async def receive() -> dict[str, Any]:
+        return next(messages, {"type": "http.disconnect"})
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(msg: dict[str, Any]) -> None:
+        sent.append(msg)
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/import",
+        "raw_path": b"/v1/import",
+        "query_string": b"",
+        "headers": [(b"content-type", b"multipart/form-data; boundary=disc")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("127.0.0.1", 8765),
+    }
+
+    async with app.router.lifespan_context(app):
+        await app(scope, receive, send)
+
+    start_msg = next(m for m in sent if m["type"] == "http.response.start")
+    body_bytes = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    assert start_msg["status"] == 400
+    assert json.loads(body_bytes)["error"]["code"] == "client_disconnected"
+    assert opened_spools
+    assert all(fh.closed for fh in opened_spools)
+
+
+@pytest.mark.asyncio
+async def test_import_openapi_declares_multipart_request_body(
+    server_client: httpx.AsyncClient,
+) -> None:
+    """``/openapi.json`` must continue advertising the multipart ``payload`` and
+    ``manifest`` fields for ``POST /v1/import``."""
+    resp = await server_client.get("/openapi.json")
+    assert resp.status_code == 200
+    op = resp.json()["paths"]["/v1/import"]["post"]
+    schema = op["requestBody"]["content"]["multipart/form-data"]["schema"]
+    assert set(schema["required"]) == {"payload", "manifest"}
+    assert schema["properties"]["payload"]["format"] == "binary"
+    assert schema["properties"]["manifest"]["type"] == "string"
+
+
+@pytest.mark.asyncio
+async def test_save_payload_enforces_defense_in_depth_quota(tmp_path: Path) -> None:
+    """Direct callers of ``_save_payload`` still hit the 413 ``import_too_large`` cap."""
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+
+    from dikw_core.server.errors import ApiError
+    from dikw_core.server.routes_import import _save_payload
+
+    upload = StarletteUploadFile(file=io.BytesIO(b"x" * 128), filename="u.tar.gz")
+    try:
+        with pytest.raises(ApiError) as exc_info:
+            await _save_payload(upload, tmp_path / "out.tar.gz", max_bytes=64)
+        assert exc_info.value.status_code == 413
+        assert exc_info.value.code == "import_too_large"
+    finally:
+        await upload.close()
 
 
 @pytest.mark.asyncio
