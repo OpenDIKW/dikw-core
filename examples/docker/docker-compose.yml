@@ -55,7 +55,7 @@ services:
       GITEE_API_KEY: ${GITEE_API_KEY:-}
       DIKW_LOG_LEVEL: ${DIKW_LOG_LEVEL:-INFO}
     ports:
-      - "8765:8765"
+      - "127.0.0.1:8765:8765"
     volumes:
       - ./base:/base
     healthcheck:

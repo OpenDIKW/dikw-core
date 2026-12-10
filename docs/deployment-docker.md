@@ -69,6 +69,12 @@ keeps the quick-start under a screenful.
 └──────────────────┘         └──────────────────────────────────────┘
 ```
 
+Compose publishes the HTTP API on the Docker host at `127.0.0.1:8765`.
+Access from another machine requires a TLS-terminating reverse proxy.
+Run the proxy on the host, forward requests to `http://127.0.0.1:8765`,
+and configure remote clients to use its HTTPS URL so their bearer tokens
+travel over TLS.
+
 - **Postgres image pin**: `pgvector/pgvector:0.8.2-pg18` ties the
   pgvector extension to v0.8.2 and Postgres to the 18.x line. The CI
   pipeline uses the same tag, so passing CI implies the same backend
