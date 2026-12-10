@@ -70,7 +70,7 @@ from ..schemas import ChunkRecord, DocumentRecord, Hit, Layer, LinkRecord, LinkT
 from ..storage import Storage, build_storage
 from ..storage._schema import SCHEMA_VERSION
 from ..storage.base import NotSupported
-from .dataset import DatasetSpec, validate_dataset_name
+from .dataset import MAX_EVAL_QUERIES, DatasetSpec, validate_dataset_name
 from .fake_embedder import FakeEmbeddings
 from .judge import (
     CategoryOption,
@@ -554,6 +554,9 @@ async def run_eval(
     (default, BM25+vec via RRF), ``"bm25"``, ``"vector"``, or ``"all"``
     (run all three sequentially against the same ingested corpus).
     """
+    # Python callers can supply a DatasetSpec directly, bypassing the YAML loader.
+    if len(spec.queries) > MAX_EVAL_QUERIES:
+        raise EvalError(f"query count exceeds limit ({MAX_EVAL_QUERIES})")
     if not spec.corpus_dir.is_dir():
         raise EvalError(f"corpus directory not found: {spec.corpus_dir}")
 

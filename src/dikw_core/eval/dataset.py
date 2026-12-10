@@ -42,6 +42,14 @@ from pydantic import (
 
 from ..yaml_safe import safe_load_yaml
 
+# BEIR Quora test has 10,000 queries (~66,000 YAML nodes); ArguAna
+# includes queries over 5,000 characters. Both packaged and path-based
+# datasets use these bounds before the eval runner builds a provider.
+MAX_EVAL_YAML_BYTES = 4 * 1024 * 1024
+MAX_EVAL_YAML_NODES = 100_000
+MAX_EVAL_QUERIES = 14_000
+MAX_EVAL_QUERY_CHARS = 8192
+
 # Retrieval metrics — gated by ``run_eval``. ``ndcg_at_10`` / ``recall_at_100``
 # are added for public-benchmark calibration (BEIR / CMTEB report these as
 # defaults); the dogfood mvp dataset does not have to set them.
@@ -222,7 +230,7 @@ class Query(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    q: str
+    q: str = Field(max_length=MAX_EVAL_QUERY_CHARS)
     id: str | None = None
     query_type: QueryType | None = None
     expect_any: list[str] = Field(default_factory=list)
@@ -590,20 +598,21 @@ def _parse_judge_section(raw: Any) -> JudgeSection:
 
 
 def _read_yaml(path: Path) -> Any:
-    """Load a dataset YAML file with unconditional alias/anchor/merge-key
-    rejection and nesting-depth caps, translating YAML errors into
-    :class:`DatasetError`. Linear node/raw size caps are left unbounded here
-    so large official benchmark splits (e.g. BEIR ``queries.yaml``) keep
-    loading without risking exponential YAML expansion."""
+    """Bound the read before decoding, then enforce the node budget during composition."""
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_EVAL_YAML_BYTES + 1)
+    if len(raw) > MAX_EVAL_YAML_BYTES:
+        raise DatasetError(f"{path}: YAML exceeds raw size limit ({MAX_EVAL_YAML_BYTES} bytes)")
     try:
         return (
             safe_load_yaml(
-                path.read_text(encoding="utf-8"),
-                enforce_size_limits=False,
+                raw.decode("utf-8"),
+                max_raw_bytes=MAX_EVAL_YAML_BYTES,
+                max_nodes=MAX_EVAL_YAML_NODES,
             )
             or {}
         )
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, UnicodeDecodeError) as e:
         raise DatasetError(f"{path}: invalid YAML: {e}") from e
 
 
@@ -716,6 +725,8 @@ def _load_queries(path: Path) -> list[Query]:
     items = raw.get("queries") if isinstance(raw, dict) else None
     if not isinstance(items, list) or not items:
         raise DatasetError(f"{q_path}: expected at least one query under 'queries:'")
+    if len(items) > MAX_EVAL_QUERIES:
+        raise DatasetError(f"{q_path}: query count exceeds limit ({MAX_EVAL_QUERIES})")
     queries: list[Query] = []
     for i, entry in enumerate(items):
         if not isinstance(entry, dict):

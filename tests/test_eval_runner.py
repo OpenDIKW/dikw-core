@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
+from dikw_core.eval import runner
 from dikw_core.eval.dataset import (
     DatasetSpec,
     Query,
@@ -19,6 +21,23 @@ from dikw_core.eval.runner import (
     check_thresholds,
     run_eval,
 )
+
+
+@pytest.mark.asyncio
+async def test_direct_eval_rejects_over_budget_before_embedding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runner, "MAX_EVAL_QUERIES", 1)
+    spec = DatasetSpec(
+        name="toy",
+        corpus_dir=tmp_path,
+        thresholds={},
+        queries=[Query(q="alpha", expect_none=True), Query(q="beta", expect_none=True)],
+    )
+    embedder = AsyncMock()
+    with pytest.raises(EvalError, match=r"query count exceeds limit \(1\)"):
+        await run_eval(spec, embedder=embedder, cache_mode="off")
+    embedder.embed.assert_not_awaited()
 
 
 def _write_dataset(
