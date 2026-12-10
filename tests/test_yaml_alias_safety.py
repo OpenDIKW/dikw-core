@@ -551,9 +551,7 @@ def test_eval_sibling_yamls_reject_aliases_and_depth_budget(
 def test_eval_dataset_allows_large_linear_yaml_while_blocking_aliases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Eval datasets disable linear node caps so large official benchmark
-    ``queries.yaml`` files keep loading while aliases/anchors/merge keys and
-    nesting-depth caps stay enforced."""
+    """Eval files use a separate node budget for official benchmark splits."""
     ds = _write_minimal_eval_dataset(tmp_path)
     monkeypatch.setattr(yaml_safe, "DEFAULT_MAX_YAML_NODES", 3)
     spec = load_dataset(ds)

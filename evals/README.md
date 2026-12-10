@@ -17,6 +17,11 @@ evals/datasets/<name>/
 
 Missing any piece → `dikw client eval` prints a specific error and exits 2.
 
+Each dataset YAML file (`dataset.yaml`, `queries.yaml`, `targets.yaml`, or
+`expected.yaml`) may contain up to 4 MiB of UTF-8 input and 100,000 YAML
+nodes. A dataset may contain up to 14,000 queries, each with at most 8,192
+characters in `q`. Eval rejects an over-limit dataset before embedding.
+
 ### `dataset.yaml`
 
 ```yaml

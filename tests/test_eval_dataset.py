@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from dikw_core.eval import dataset
 from dikw_core.eval.dataset import (
     DatasetError,
     DatasetSpec,
@@ -74,6 +75,49 @@ def test_load_dataset_missing_dataset_yaml_raises(tmp_path: Path) -> None:
     ds = _write_valid_dataset(tmp_path)
     (ds / "dataset.yaml").unlink()
     with pytest.raises(DatasetError, match=r"dataset\.yaml"):
+        load_dataset(ds)
+
+
+def test_benchmark_sized_queries_load(tmp_path: Path) -> None:
+    ds = _write_valid_dataset(tmp_path)
+    # Multi-thousand-query BEIR splits exceed the general 10,000-node cap.
+    rows = [f"- q: question {i}\n  expect_any: [alpha]\n" for i in range(2000)]
+    (ds / "queries.yaml").write_text("queries:\n" + "".join(rows), encoding="utf-8")
+    assert len(load_dataset(ds).queries) == 2000
+
+
+@pytest.mark.parametrize(
+    "filename", ["dataset.yaml", "queries.yaml", "targets.yaml", "expected.yaml"]
+)
+def test_eval_yaml_byte_limit_precedes_decoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
+) -> None:
+    ds = _write_valid_dataset(tmp_path)
+    monkeypatch.setattr(dataset, "MAX_EVAL_YAML_BYTES", 128)
+    (ds / filename).write_bytes(b"#" * 128 + b"\xff")
+    with pytest.raises(DatasetError, match=rf"{filename}.*raw size limit"):
+        load_dataset(ds)
+
+
+def test_eval_yaml_node_limit_during_composition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds = _write_valid_dataset(tmp_path)
+    monkeypatch.setattr(dataset, "MAX_EVAL_YAML_NODES", 14)
+    # The invalid tag would fail at construction, after composition.
+    (ds / "queries.yaml").write_text(
+        "queries: [!unknown x, a, b, c, d, e, f, g, h, i, j, k]\n", encoding="utf-8"
+    )
+    with pytest.raises(DatasetError, match=r"queries\.yaml.*node count exceeds limit"):
+        load_dataset(ds)
+
+
+def test_query_text_length_limit(tmp_path: Path) -> None:
+    ds = _write_valid_dataset(tmp_path)
+    (ds / "queries.yaml").write_text(
+        "queries:\n- expect_none: true\n  q: " + "q" * 8193, encoding="utf-8"
+    )
+    with pytest.raises(DatasetError, match="8192 characters"):
         load_dataset(ds)
 
 

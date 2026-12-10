@@ -21,10 +21,12 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
+from dikw_core.eval import dataset
 from dikw_core.server import synth_op
 from dikw_core.server.errors import BadRequest
 from dikw_core.server.synth_op import _resolve_eval_modes, _resolve_judge_sample
@@ -83,6 +85,21 @@ def test_resolve_judge_sample_passes_through_positive_int_and_none() -> None:
 def test_resolve_judge_sample_rejects_nonpositive() -> None:
     with pytest.raises(BadRequest):
         _resolve_judge_sample(0)
+
+
+@pytest.mark.asyncio
+async def test_eval_query_budget_precedes_embedding(
+    server_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dataset, "MAX_EVAL_QUERIES", 1)
+    build_embedder = Mock(side_effect=AssertionError("unexpected embedder construction"))
+    monkeypatch.setattr(synth_op, "build_embedder", build_embedder)
+    resp = await server_client.post("/v1/eval", json={"dataset": "mvp"})
+    assert resp.status_code == 200, resp.text
+    task = await wait_task_terminal(server_client, resp.json()["task_id"])
+    assert task["status"] == "failed"
+    assert "query count exceeds limit (1)" in task["error"]["message"]
+    build_embedder.assert_not_called()
 
 
 @pytest.mark.asyncio
